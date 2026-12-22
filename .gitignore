@@ -1,0 +1,6 @@
+/target
+/*.exe
+*.old.*
+*.pdb
+*.log
+*.mbtree
