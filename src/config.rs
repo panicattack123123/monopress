@@ -171,6 +171,9 @@ pub struct AppConfig {
     pub suffix: OutputSuffix,
     pub custom_output_dir: Option<String>,
     pub overwrite_existing: bool,
+    pub auto_downscale: bool,
+    pub strip_metadata: bool,
+    pub auto_copy_output: bool,
     pub check_updates: bool,
     pub skipped_update_tag: String,
     pub custom_ffmpeg_dir: Option<String>,
@@ -194,6 +197,9 @@ impl Default for AppConfig {
             suffix: OutputSuffix::Mono,
             custom_output_dir: None,
             overwrite_existing: false,
+            auto_downscale: true,
+            strip_metadata: false,
+            auto_copy_output: false,
             check_updates: true,
             skipped_update_tag: String::new(),
             custom_ffmpeg_dir: None,
@@ -202,6 +208,37 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn apply_discord_preset(&mut self) {
+        self.mode = CompressMode::TargetSize;
+        self.target_mb = 10.0;
+        self.codec = VideoCodec::H264;
+        if self.audio == AudioOption::Copy {
+            self.audio = AudioOption::Aac128k;
+        }
+        self.auto_downscale = true;
+    }
+
+    pub fn apply_telegram_preset(&mut self) {
+        self.mode = CompressMode::TargetSize;
+        self.target_mb = 50.0;
+        self.codec = VideoCodec::H265;
+        if self.audio == AudioOption::Copy {
+            self.audio = AudioOption::Aac128k;
+        }
+        self.auto_downscale = true;
+    }
+
+    pub fn is_discord_preset(&self) -> bool {
+        self.mode == CompressMode::TargetSize
+            && (self.target_mb - 10.0).abs() < 0.01
+            && self.codec == VideoCodec::H264
+    }
+
+    pub fn is_telegram_preset(&self) -> bool {
+        self.mode == CompressMode::TargetSize
+            && (self.target_mb - 50.0).abs() < 0.01
+            && self.codec == VideoCodec::H265
+    }
     pub fn data_dir() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA") {
             PathBuf::from(appdata).join("monopress")

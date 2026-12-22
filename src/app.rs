@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, FontFamily, FontId, Frame, Id, Key, Layout, Margin, Pos2, Rect,
-    RichText, Rounding, ScrollArea, Sense, Stroke, Vec2, ViewportCommand,
+    self, Align, Align2, Color32, ColorImage, FontFamily, FontId, Frame, Id, Key, Layout, Margin,
+    Pos2, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
+    ViewportCommand,
 };
 use mono_core::theme::{
     clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS, BG_CARD,
-    BG_HOVER, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use mono_core::updater::UpdaterHandle;
 use mono_core::widgets::{mini_tag, mono_card, toast_overlay, update_badge_button};
@@ -21,17 +22,23 @@ use crate::config::{
     AppConfig, AudioOption, CompressMode, FpsOption, OutputSuffix, ScaleOption, SpeedPreset,
     VideoCodec,
 };
-use crate::encoder::{build_encode_plan, estimate_encode, AvailableEncoders};
-use crate::probe::{format_bytes, format_duration, MediaInfo, ToolPaths};
+use crate::encoder::{
+    build_encode_plan, estimate_encode, AvailableEncoders, ItemEdits, MIN_TRIM_DURATION_SEC,
+};
+use crate::probe::{
+    format_bytes, format_duration, format_timecode, parse_timecode, MediaInfo, ToolPaths,
+};
 use crate::tray::{AppTray, TrayAction};
 use crate::win::{
-    apply_dwm_style, collect_video_files, drain_ipc_paths, hide_hwnd, is_autostart_enabled,
-    is_context_menu_enabled, is_window_visible, open_folder, open_in_explorer, park_hwnd_offscreen,
-    pick_folder, pick_video_files, position_hwnd_on_cursor_monitor, set_autostart,
-    set_context_menu, should_hide_child_tray, show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard,
-    wake_hidden_hwnd, SingleInstanceGuard,
+    apply_dwm_style, collect_video_files, copy_file_to_clipboard, drain_ipc_paths, hide_hwnd,
+    is_autostart_enabled, is_context_menu_enabled, is_window_visible, open_folder,
+    open_in_explorer, park_hwnd_offscreen, pick_folder, pick_video_files,
+    position_hwnd_on_cursor_monitor, set_autostart, set_context_menu, should_hide_child_tray,
+    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
 };
-use crate::worker::{EncodeCmd, EncodeJob, ProbeCmd, WorkerEvent, WorkerHandle};
+use crate::worker::{
+    EncodeCmd, EncodeJob, OvershootRetrySpec, ProbeCmd, WorkerEvent, WorkerHandle,
+};
 
 const GITHUB_REPO: &str = "panicattack123123/monopress";
 
@@ -55,7 +62,6 @@ enum ItemStatus {
     },
 }
 
-#[derive(Debug, Clone)]
 struct QueueItem {
     id: u64,
     input_path: PathBuf,
@@ -66,6 +72,12 @@ struct QueueItem {
     output_path: Option<PathBuf>,
     log: Option<String>,
     show_log: bool,
+    edits: ItemEdits,
+    trim_expanded: bool,
+    trim_start_text: String,
+    trim_end_text: String,
+    filmstrip_requested: bool,
+    filmstrip_tex: Option<TextureHandle>,
 }
 
 impl QueueItem {
@@ -84,6 +96,30 @@ impl QueueItem {
     fn is_encoding(&self) -> bool {
         matches!(self.status, ItemStatus::Encoding { .. })
     }
+
+    fn total_duration(&self) -> f64 {
+        self.media.as_ref().map(|m| m.duration_sec).unwrap_or(0.0)
+    }
+
+    fn can_trim(&self) -> bool {
+        self.total_duration() >= MIN_TRIM_DURATION_SEC
+    }
+
+    fn sync_trim_texts(&mut self) {
+        let total = self.total_duration();
+        let show_h = total >= 3600.0;
+        let start = self.edits.trim_start.unwrap_or(0.0).clamp(0.0, total);
+        let end = self.edits.trim_end.unwrap_or(total).clamp(start, total);
+        self.trim_start_text = format_timecode(start, show_h);
+        self.trim_end_text = format_timecode(end, show_h);
+    }
+
+    fn on_edited(&mut self) {
+        if matches!(self.status, ItemStatus::Done { .. }) {
+            self.status = ItemStatus::Queued;
+            self.output_path = None;
+        }
+    }
 }
 
 enum InstanceSignal {
@@ -92,12 +128,17 @@ enum InstanceSignal {
 
 pub struct MonopressApp {
     config: AppConfig,
-    target_mb_text: String,
+    custom_val_text: String,
     tools: ToolPaths,
     encoders: AvailableEncoders,
     worker: WorkerHandle,
     queue: Vec<QueueItem>,
     next_item_id: u64,
+
+    batch_active: bool,
+    batch_completed: usize,
+    batch_failed: usize,
+    batch_reserved_outputs: HashSet<String>,
 
     show_settings: bool,
     autostart_cached: bool,
@@ -221,18 +262,22 @@ impl MonopressApp {
             },
         );
 
-        let target_mb_text = format_mb_input(config.target_mb);
+        let custom_val_text = format_custom_mode_val(&config);
         let autostart_cached = is_autostart_enabled();
         let context_menu_cached = is_context_menu_enabled();
 
         let mut app = Self {
             config,
-            target_mb_text,
+            custom_val_text,
             tools: ToolPaths::default(),
             encoders: AvailableEncoders::default(),
             worker,
             queue: Vec::new(),
             next_item_id: 1,
+            batch_active: false,
+            batch_completed: 0,
+            batch_failed: 0,
+            batch_reserved_outputs: HashSet::new(),
             show_settings: false,
             autostart_cached,
             context_menu_cached,
@@ -259,13 +304,16 @@ impl MonopressApp {
         if !initial_paths.is_empty() {
             app.enqueue_paths(&initial_paths);
         }
-        // Also drain any leftover IPC files queued while launching
         let ipc_paths = drain_ipc_paths();
         if !ipc_paths.is_empty() {
             app.enqueue_paths(&ipc_paths);
         }
 
         app
+    }
+
+    fn sync_custom_val_text(&mut self) {
+        self.custom_val_text = format_custom_mode_val(&self.config);
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -309,6 +357,12 @@ impl MonopressApp {
                 output_path: None,
                 log: None,
                 show_log: false,
+                edits: ItemEdits::default(),
+                trim_expanded: false,
+                trim_start_text: "00:00".to_string(),
+                trim_end_text: "00:00".to_string(),
+                filmstrip_requested: false,
+                filmstrip_tex: None,
             });
             let _ = self.worker.probe_tx.send(ProbeCmd::ProbeFile { id, path });
             added += 1;
@@ -317,7 +371,7 @@ impl MonopressApp {
     }
 
     fn start_compression(&mut self) {
-        let Some(ref ffmpeg_path) = self.tools.ffmpeg else {
+        if self.tools.ffmpeg.is_none() {
             let msg = self
                 .config
                 .lang
@@ -325,41 +379,108 @@ impl MonopressApp {
                 .to_string();
             self.show_toast(msg);
             return;
-        };
-
-        let mut jobs = Vec::new();
-        let mut reserved_outputs = HashSet::new();
-        for item in &mut self.queue {
-            if item.is_ready_to_compress() {
-                if let Some(ref media) = item.media {
-                    let plan = build_encode_plan(
-                        item.id,
-                        &item.input_path,
-                        media,
-                        &self.config,
-                        &self.encoders,
-                        &mut reserved_outputs,
-                    );
-                    item.status = ItemStatus::Queued;
-                    item.log = None;
-                    item.show_log = false;
-                    jobs.push(EncodeJob {
-                        id: item.id,
-                        duration_sec: media.duration_sec,
-                        plan,
-                    });
-                }
-            }
         }
 
-        if jobs.is_empty() {
+        let mut any_ready = false;
+        for item in &mut self.queue {
+            if item.is_ready_to_compress() {
+                item.status = ItemStatus::Queued;
+                item.log = None;
+                item.show_log = false;
+                any_ready = true;
+            }
+        }
+        if !any_ready {
             return;
         }
 
-        let _ = self.worker.encode_tx.send(EncodeCmd::StartBatch {
-            ffmpeg_path: ffmpeg_path.clone(),
-            jobs,
+        self.batch_active = true;
+        self.batch_completed = 0;
+        self.batch_failed = 0;
+        self.batch_reserved_outputs.clear();
+        self.dispatch_next_job();
+    }
+
+    fn dispatch_next_job(&mut self) {
+        if !self.batch_active {
+            return;
+        }
+        let Some(ffmpeg_path) = self.tools.ffmpeg.clone() else {
+            self.finish_batch(false);
+            return;
+        };
+
+        let next_idx = self
+            .queue
+            .iter()
+            .position(|item| item.media.is_some() && matches!(item.status, ItemStatus::Queued));
+
+        let Some(idx) = next_idx else {
+            self.finish_batch(false);
+            return;
+        };
+
+        let item = &mut self.queue[idx];
+        let media = item.media.clone().unwrap();
+        let plan = build_encode_plan(
+            item.id,
+            &item.input_path,
+            &media,
+            &self.config,
+            &self.encoders,
+            &item.edits,
+            None,
+            None,
+            &mut self.batch_reserved_outputs,
+        );
+        let retry_spec = plan.target_bytes_limit.map(|_| OvershootRetrySpec {
+            input_path: item.input_path.clone(),
+            media,
+            cfg: self.config.clone(),
+            encoders: self.encoders.clone(),
+            edits: item.edits.clone(),
         });
+
+        item.trim_expanded = false;
+        item.output_path = Some(plan.output_path.clone());
+        item.status = ItemStatus::Encoding {
+            pct: 0.0,
+            speed: String::new(),
+            eta_sec: None,
+            pass: None,
+        };
+
+        let job = EncodeJob {
+            id: item.id,
+            plan,
+            retry_spec,
+        };
+        let _ = self
+            .worker
+            .encode_tx
+            .send(EncodeCmd::StartJob { ffmpeg_path, job });
+    }
+
+    fn finish_batch(&mut self, cancelled: bool) {
+        self.batch_active = false;
+        self.batch_reserved_outputs.clear();
+        let lang = self.config.lang;
+        if let Some(ref tray) = self.tray {
+            tray.set_tooltip(lang.pick(
+                "monopress — сжатие видео",
+                "monopress — video compressor",
+            ));
+        }
+        if cancelled {
+            self.show_toast(lang.pick("Сжатие отменено", "Compression cancelled"));
+        } else if self.batch_completed > 1 && self.batch_failed == 0 {
+            let msg = if lang == crate::i18n::Lang::Ru {
+                format!("Готово: {} файлов", self.batch_completed)
+            } else {
+                format!("Done: {} files", self.batch_completed)
+            };
+            self.show_toast(msg);
+        }
     }
 
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
@@ -390,6 +511,7 @@ impl MonopressApp {
             return;
         }
         self.force_quit = true;
+        self.batch_active = false;
         self.stop_flag.store(true, Ordering::SeqCst);
         self._instance_guard.signal_waiter();
         self.worker.control.kill_and_cleanup_now();
@@ -484,7 +606,6 @@ impl MonopressApp {
                 WorkerEvent::ToolsReady { tools, encoders } => {
                     self.tools = tools;
                     self.encoders = encoders;
-                    // Retry any items that failed probing once ffmpeg is available
                     if self.tools.ffmpeg.is_some() {
                         for item in &mut self.queue {
                             if matches!(item.status, ItemStatus::ProbeFailed(_)) {
@@ -503,12 +624,29 @@ impl MonopressApp {
                             item.file_size = info.size_bytes;
                         }
                         item.media = Some(info);
+                        item.sync_trim_texts();
                         item.status = ItemStatus::Queued;
                     }
                 }
                 WorkerEvent::ProbeError { id, error } => {
                     if let Some(item) = self.queue.iter_mut().find(|i| i.id == id) {
                         item.status = ItemStatus::ProbeFailed(error);
+                    }
+                }
+                WorkerEvent::FilmstripReady { id, data } => {
+                    if let Some(item) = self.queue.iter_mut().find(|i| i.id == id) {
+                        if data.rgba.len() == data.width * data.height * 4 {
+                            let img = ColorImage::from_rgba_unmultiplied(
+                                [data.width, data.height],
+                                &data.rgba,
+                            );
+                            let tex = ctx.load_texture(
+                                format!("filmstrip_{}", id),
+                                img,
+                                TextureOptions::LINEAR,
+                            );
+                            item.filmstrip_tex = Some(tex);
+                        }
                     }
                 }
                 WorkerEvent::Started { id, output_path } => {
@@ -550,7 +688,10 @@ impl MonopressApp {
                     out_size,
                     log,
                 } => {
+                    self.batch_completed += 1;
                     let mut toast_msg = None;
+                    let copied = self.config.auto_copy_output
+                        && copy_file_to_clipboard(&output_path).is_ok();
                     if let Some(item) = self.queue.iter_mut().find(|i| i.id == id) {
                         let orig = item.file_size;
                         item.output_path = Some(output_path);
@@ -558,52 +699,43 @@ impl MonopressApp {
                         item.status = ItemStatus::Done { out_size };
                         if orig > 0 {
                             let delta = savings_percent(orig, out_size);
-                            toast_msg = Some(format!(
+                            let base = format!(
                                 "{}: {}",
                                 lang.pick("Сжато", "Compressed"),
                                 delta
-                            ));
+                            );
+                            toast_msg = Some(if copied {
+                                format!("{} · {}", base, lang.pick("в буфере", "copied"))
+                            } else {
+                                base
+                            });
                         }
                     }
                     if let Some(m) = toast_msg {
                         self.show_toast(m);
                     }
+                    self.dispatch_next_job();
                 }
-                WorkerEvent::Cancelled { id } => {
+                WorkerEvent::Cancelled { id, batch } => {
                     if let Some(item) = self.queue.iter_mut().find(|i| i.id == id) {
                         item.status = ItemStatus::Cancelled;
                         item.output_path = None;
                     }
+                    if batch {
+                        self.finish_batch(true);
+                    } else {
+                        self.dispatch_next_job();
+                    }
                 }
                 WorkerEvent::Error { id, summary, log } => {
+                    self.batch_failed += 1;
                     if let Some(item) = self.queue.iter_mut().find(|i| i.id == id) {
                         item.status = ItemStatus::Error { summary };
                         item.log = Some(log);
                         item.output_path = None;
                     }
                     self.show_toast(lang.pick("Ошибка FFmpeg", "FFmpeg error"));
-                }
-                WorkerEvent::BatchFinished {
-                    completed,
-                    failed,
-                    cancelled,
-                } => {
-                    if let Some(ref tray) = self.tray {
-                        tray.set_tooltip(lang.pick(
-                            "monopress — сжатие видео",
-                            "monopress — video compressor",
-                        ));
-                    }
-                    if cancelled {
-                        self.show_toast(lang.pick("Сжатие отменено", "Compression cancelled"));
-                    } else if completed > 1 && failed == 0 {
-                        let msg = if lang == crate::i18n::Lang::Ru {
-                            format!("Готово: {} файлов", completed)
-                        } else {
-                            format!("Done: {} files", completed)
-                        };
-                        self.show_toast(msg);
-                    }
+                    self.dispatch_next_job();
                 }
             }
         }
@@ -624,10 +756,7 @@ impl MonopressApp {
                         };
                         self.show_toast(msg);
                     } else {
-                        self.show_toast(lang.pick(
-                            "Установлена последняя версия",
-                            "Up to date",
-                        ));
+                        self.show_toast(lang.pick("Установлена последняя версия", "Up to date"));
                     }
                 } else if upd.last_error.is_some() {
                     self.show_toast(lang.pick(
@@ -647,14 +776,13 @@ impl MonopressApp {
             .frame(
                 Frame::none()
                     .fill(BG_CANVAS)
-                    .inner_margin(Margin::symmetric(12.0, 9.0))
+                    .inner_margin(Margin::symmetric(14.0, 9.0))
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Brand + window drag area
                     let drag_resp = ui
                         .horizontal(|ui| {
                             let (dot_rect, _) =
@@ -679,43 +807,25 @@ impl MonopressApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Close (Quit) button
-                        let quit_btn = ui.add(
-                            egui::Button::new(
-                                RichText::new("×")
-                                    .font(FontId::new(14.0, FontFamily::Monospace))
-                                    .color(TEXT_SECONDARY),
-                            )
-                            .fill(BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .rounding(Rounding::same(6.0))
-                            .min_size(Vec2::new(26.0, 24.0)),
-                        );
-                        if quit_btn
-                            .on_hover_text(lang.pick("Закрыть monopress", "Quit monopress"))
-                            .clicked()
-                        {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+
+                        if ghost_text_btn(
+                            ui,
+                            "×",
+                            14.0,
+                            false,
+                            true,
+                            lang.pick("Закрыть monopress", "Quit monopress"),
+                        ) {
                             self.quit_app(ctx);
                         }
 
-                        // Minimize to tray button
-                        let min_btn = ui.add(
-                            egui::Button::new(
-                                RichText::new("—")
-                                    .font(FontId::new(12.0, FontFamily::Monospace))
-                                    .color(TEXT_SECONDARY),
-                            )
-                            .fill(BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .rounding(Rounding::same(6.0))
-                            .min_size(Vec2::new(26.0, 24.0)),
-                        );
                         let min_tip = if self.tray.is_some() {
                             lang.pick("Свернуть в трей", "Minimize to tray")
                         } else {
                             lang.pick("Свернуть", "Minimize")
                         };
-                        if min_btn.on_hover_text(min_tip).clicked() {
+                        if ghost_text_btn(ui, "—", 12.0, false, true, min_tip) {
                             if self.tray.is_some() {
                                 self.set_visible(ctx, false);
                             } else {
@@ -723,7 +833,6 @@ impl MonopressApp {
                             }
                         }
 
-                        // Settings gear button (custom crisp vector icon)
                         if gear_icon_button(
                             ui,
                             self.show_settings,
@@ -732,7 +841,6 @@ impl MonopressApp {
                             self.show_settings = !self.show_settings;
                         }
 
-                        // Quiet GitHub Releases update pill
                         if let Some(ref info) = upd.info {
                             update_badge_button(
                                 ui,
@@ -746,7 +854,6 @@ impl MonopressApp {
                             );
                         }
 
-                        // Flexible drag space
                         let avail = ui.available_size();
                         if avail.x > 12.0 {
                             let (_, r) =
@@ -766,6 +873,57 @@ impl MonopressApp {
 
         mono_card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 7.0;
+
+            // Mode row (power-user access to TargetSize / CRF / Ratio)
+            ui.horizontal(|ui| {
+                setting_label(ui, lang.pick("Режим", "Mode"));
+                if pill_toggle(
+                    ui,
+                    lang.pick("Размер", "Size"),
+                    self.config.mode == CompressMode::TargetSize,
+                ) {
+                    self.config.mode = CompressMode::TargetSize;
+                    self.sync_custom_val_text();
+                    dirty = true;
+                }
+                if pill_toggle(ui, "CRF", self.config.mode == CompressMode::Quality) {
+                    self.config.mode = CompressMode::Quality;
+                    self.sync_custom_val_text();
+                    dirty = true;
+                }
+                if pill_toggle(
+                    ui,
+                    lang.pick("Доля %", "Ratio %"),
+                    self.config.mode == CompressMode::Ratio,
+                ) {
+                    self.config.mode = CompressMode::Ratio;
+                    self.sync_custom_val_text();
+                    dirty = true;
+                }
+            });
+
+            if self.config.mode == CompressMode::Quality {
+                ui.horizontal(|ui| {
+                    setting_label(ui, lang.pick("Пресет", "Speed"));
+                    for sp in [SpeedPreset::Fast, SpeedPreset::Balanced, SpeedPreset::Small] {
+                        if pill_toggle(ui, sp.label(lang), self.config.speed == sp) {
+                            self.config.speed = sp;
+                            dirty = true;
+                        }
+                    }
+                });
+            } else if self.config.mode == CompressMode::Ratio {
+                ui.horizontal(|ui| {
+                    setting_label(ui, lang.pick("Доля", "Ratio"));
+                    for pct in [25u32, 50, 75] {
+                        if pill_toggle(ui, &format!("{}%", pct), self.config.ratio_pct == pct) {
+                            self.config.ratio_pct = pct;
+                            self.sync_custom_val_text();
+                            dirty = true;
+                        }
+                    }
+                });
+            }
 
             // Codec row
             ui.horizontal(|ui| {
@@ -801,7 +959,7 @@ impl MonopressApp {
                 }
             });
 
-            // FPS + Audio row
+            // FPS row
             ui.horizontal(|ui| {
                 setting_label(ui, "FPS");
                 for opt in [FpsOption::Keep, FpsOption::Fps60, FpsOption::Fps30] {
@@ -812,6 +970,7 @@ impl MonopressApp {
                 }
             });
 
+            // Audio row
             ui.horizontal(|ui| {
                 setting_label(ui, lang.pick("Аудио", "Audio"));
                 for opt in [
@@ -827,7 +986,7 @@ impl MonopressApp {
                 }
             });
 
-            // 2-Pass / Multipass + Suffix
+            // Suffix row
             ui.horizontal(|ui| {
                 setting_label(ui, lang.pick("Суффикс", "Suffix"));
                 if pill_toggle(ui, "_mono.mp4", self.config.suffix == OutputSuffix::Mono) {
@@ -852,7 +1011,10 @@ impl MonopressApp {
                     .custom_output_dir
                     .as_deref()
                     .map(|p| truncate_middle(p, 22))
-                    .unwrap_or_else(|| lang.pick("Рядом с оригиналом", "Next to source").to_string());
+                    .unwrap_or_else(|| {
+                        lang.pick("Рядом с оригиналом", "Next to source")
+                            .to_string()
+                    });
                 if pill_button(ui, &folder_label) {
                     if let Some(dir) = pick_folder(
                         self.hwnd,
@@ -868,17 +1030,56 @@ impl MonopressApp {
                 }
             });
 
+            // Encoding & privacy toggles
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .checkbox(
                         &mut self.config.two_pass,
-                        RichText::new(lang.pick(
-                            "2-pass (CPU) / Multipass (NVENC)",
-                            "2-pass (CPU) / Multipass (NVENC)",
-                        ))
-                        .font(FontId::new(11.0, FontFamily::Proportional))
-                        .color(TEXT_SECONDARY),
+                        RichText::new("2-pass / Multipass")
+                            .font(FontId::new(11.0, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
                     )
+                    .changed()
+                {
+                    dirty = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.auto_downscale,
+                        RichText::new(lang.pick("Авто 720p/30fps", "Auto downscale"))
+                            .font(FontId::new(11.0, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .on_hover_text(lang.pick(
+                        "Снижать разрешение и FPS, если битрейт слишком низкий",
+                        "Lower resolution & FPS automatically at very low bitrates",
+                    ))
+                    .changed()
+                {
+                    dirty = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.strip_metadata,
+                        RichText::new(lang.pick("Без метаданных", "Strip metadata"))
+                            .font(FontId::new(11.0, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.auto_copy_output,
+                        RichText::new(lang.pick("Автокопировать файл", "Auto-copy file"))
+                            .font(FontId::new(11.0, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .on_hover_text(lang.pick(
+                        "Копировать готовый файл в буфер (Ctrl+V в Discord/Telegram)",
+                        "Copy output file to clipboard for direct Ctrl+V upload",
+                    ))
                     .changed()
                 {
                     dirty = true;
@@ -904,7 +1105,7 @@ impl MonopressApp {
             );
             ui.add_space(4.0);
 
-            // System integrations: Context Menu, Autostart, Language, Updates
+            // System integrations
             ui.horizontal_wrapped(|ui| {
                 let mut ctx_menu = self.context_menu_cached;
                 if ui
@@ -1055,7 +1256,6 @@ impl MonopressApp {
         let zone_h = (avail.y - 4.0).max(200.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(avail.x, zone_h), Sense::hover());
 
-        // Crisp monochrome card fill + dashed border
         ui.painter()
             .rect_filled(rect, Rounding::same(12.0), BG_CARD);
         paint_dashed_rounded_rect(ui.painter(), rect.shrink(1.0), 12.0, BORDER_STRONG, 6.0, 5.0);
@@ -1070,7 +1270,6 @@ impl MonopressApp {
                 .layout(Layout::top_down(Align::Center)),
         );
 
-        // Minimalist compression glyph matching app icon
         let (icon_rect, _) = child_ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
         paint_compress_glyph(child_ui.painter(), icon_rect, TEXT_SECONDARY);
         child_ui.add_space(10.0);
@@ -1111,10 +1310,11 @@ impl MonopressApp {
 
     fn render_queue_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let lang = self.config.lang;
-        let is_encoding = self.worker.control.is_encoding();
+        let is_encoding = self.batch_active || self.worker.control.is_encoding();
         let done_count = self.queue.iter().filter(|i| i.is_done()).count();
+        let global_mute = self.config.audio == AudioOption::Mute;
 
-        // Compact queue header bar
+        // Clean borderless queue header bar
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!(
@@ -1126,14 +1326,15 @@ impl MonopressApp {
                 .color(TEXT_MUTED),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                if !is_encoding && pill_button(ui, lang.pick("Очистить", "Clear")) {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if !is_encoding && subtle_link_btn(ui, lang.pick("Очистить", "Clear")) {
                     self.queue.clear();
                 }
-                if done_count > 0 && pill_button(ui, lang.pick("Убрать готовые", "Clear done")) {
+                if done_count > 0 && subtle_link_btn(ui, lang.pick("Убрать готовые", "Clear done"))
+                {
                     self.queue.retain(|i| !i.is_done());
                 }
-                if pill_button(ui, lang.pick("+ Файл", "+ Add")) {
+                if subtle_link_btn(ui, lang.pick("+ Файл", "+ Add")) {
                     let paths = pick_video_files(
                         self.hwnd,
                         lang.pick("Выберите видеофайлы", "Select video files"),
@@ -1148,6 +1349,7 @@ impl MonopressApp {
 
         let mut remove_id: Option<u64> = None;
         let mut copy_toast: Option<String> = None;
+        let mut filmstrip_req: Option<(u64, PathBuf, f64)> = None;
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1155,16 +1357,25 @@ impl MonopressApp {
                 ui.spacing_mut().item_spacing.y = 8.0;
 
                 for item in &mut self.queue {
+                    let item_encoding = item.is_encoding();
                     let cfg = &self.config;
                     let enc = &self.encoders;
-                    let est = item.media.as_ref().map(|m| estimate_encode(m, cfg, enc));
+                    let est = item
+                        .media
+                        .as_ref()
+                        .map(|m| estimate_encode(m, cfg, enc, &item.edits));
+                    let total_dur = item.total_duration();
+                    let is_trimmed = item.edits.is_trimmed(total_dur);
+                    let has_audio = item.media.as_ref().map(|m| m.has_audio).unwrap_or(false);
 
                     mono_card(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 5.0;
 
-                        // Row 1: filename + resolution badge + compact actions
+                        // Row 1: filename + quiet resolution + ghost vector actions
                         ui.horizontal(|ui| {
-                            let name_truncated = truncate_chars(&item.display_name, 26);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+
+                            let name_truncated = truncate_chars(&item.display_name, 22);
                             ui.label(
                                 RichText::new(name_truncated)
                                     .font(FontId::new(12.5, FontFamily::Proportional))
@@ -1174,67 +1385,140 @@ impl MonopressApp {
                             .on_hover_text(item.input_path.to_string_lossy().to_string());
 
                             if let Some(ref media) = item.media {
-                                mini_tag(ui, &media.resolution_badge());
+                                ui.label(
+                                    RichText::new(media.resolution_badge())
+                                        .font(FontId::new(10.0, FontFamily::Monospace))
+                                        .color(TEXT_MUTED),
+                                );
                             }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.spacing_mut().item_spacing.x = 2.0;
 
                                 // Remove / Cancel item
-                                let rm_tip = if item.is_encoding() {
+                                let rm_tip = if item_encoding {
                                     lang.pick("Отменить этот файл", "Cancel this file")
                                 } else {
                                     lang.pick("Удалить из очереди", "Remove from queue")
                                 };
-                                if card_action_btn(ui, "×", rm_tip) {
+                                if ghost_text_btn(ui, "×", 13.5, false, true, rm_tip) {
                                     remove_id = Some(item.id);
                                 }
 
-                                // Log button (shown when error or log exists)
+                                // Log button (only when log exists)
                                 if item.log.is_some()
-                                    && card_action_btn(
+                                    && ghost_text_btn(
                                         ui,
                                         "LOG",
+                                        9.0,
+                                        item.show_log,
+                                        true,
                                         lang.pick("Показать лог FFmpeg", "Toggle FFmpeg log"),
                                     )
                                 {
                                     item.show_log = !item.show_log;
                                 }
 
-                                // Copy path
+                                // Open in Explorer
                                 let target_path = item
                                     .output_path
                                     .as_deref()
                                     .unwrap_or(item.input_path.as_path());
-                                if card_action_btn(
-                                    ui,
-                                    "CP",
-                                    lang.pick("Копировать путь", "Copy path"),
-                                ) {
-                                    ctx.copy_text(target_path.to_string_lossy().into_owned());
-                                    copy_toast = Some(
-                                        lang.pick("Путь скопирован", "Path copied").to_string(),
-                                    );
-                                }
-
-                                // Open in Explorer
-                                if card_action_btn(
+                                if ghost_text_btn(
                                     ui,
                                     "↗",
+                                    12.0,
+                                    false,
+                                    true,
                                     lang.pick("Открыть в Проводнике", "Show in Explorer"),
                                 ) {
                                     open_in_explorer(target_path);
+                                }
+
+                                // Copy real file to clipboard (CF_HDROP -> Ctrl+V into Discord/Telegram)
+                                if copy_file_icon_btn(
+                                    ui,
+                                    lang.pick(
+                                        "Копировать файл (Ctrl+V в Discord/Telegram)",
+                                        "Copy file (Ctrl+V into Discord/Telegram)",
+                                    ),
+                                ) {
+                                    if copy_file_to_clipboard(target_path).is_ok() {
+                                        copy_toast = Some(
+                                            lang.pick(
+                                                "Файл скопирован (Ctrl+V)",
+                                                "File copied (Ctrl+V)",
+                                            )
+                                            .to_string(),
+                                        );
+                                    } else {
+                                        ctx.copy_text(target_path.to_string_lossy().into_owned());
+                                        copy_toast = Some(
+                                            lang.pick("Путь скопирован", "Path copied")
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+
+                                // Per-file Mute toggle
+                                let mute_enabled =
+                                    item.media.is_some() && has_audio && !global_mute && !item_encoding;
+                                let mute_visual = item.edits.mute || global_mute || !has_audio;
+                                let mute_tip = if !has_audio && item.media.is_some() {
+                                    lang.no_audio_tip()
+                                } else if global_mute {
+                                    lang.global_mute_tip()
+                                } else {
+                                    lang.mute_tip(item.edits.mute)
+                                };
+                                if speaker_icon_btn(
+                                    ui,
+                                    mute_visual,
+                                    item.edits.mute && !global_mute && has_audio,
+                                    mute_enabled,
+                                    mute_tip,
+                                ) {
+                                    item.edits.mute = !item.edits.mute;
+                                    item.on_edited();
+                                }
+
+                                // Per-file Trim toggle (scissors)
+                                let trim_enabled =
+                                    item.media.is_some() && item.can_trim() && !item_encoding;
+                                let trim_tip = if item.media.is_some() && !item.can_trim() {
+                                    lang.trim_unavailable_tip()
+                                } else {
+                                    lang.trim_tip()
+                                };
+                                if scissors_icon_btn(
+                                    ui,
+                                    item.trim_expanded || is_trimmed,
+                                    trim_enabled,
+                                    trim_tip,
+                                ) {
+                                    item.trim_expanded = !item.trim_expanded;
+                                    if item.trim_expanded {
+                                        item.sync_trim_texts();
+                                        if !item.filmstrip_requested && total_dur >= MIN_TRIM_DURATION_SEC {
+                                            item.filmstrip_requested = true;
+                                            filmstrip_req = Some((
+                                                item.id,
+                                                item.input_path.clone(),
+                                                total_dur,
+                                            ));
+                                        }
+                                    }
                                 }
                             });
                         });
 
                         // Row 2: JetBrains Mono metadata / live progress / result
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             match &item.status {
                                 ItemStatus::Probing => {
                                     ui.label(
-                                        RichText::new(lang.pick("Анализ метаданных...", "Probing..."))
+                                        RichText::new(lang.pick("Анализ...", "Probing..."))
                                             .font(FontId::new(10.5, FontFamily::Monospace))
                                             .color(TEXT_MUTED),
                                     );
@@ -1251,17 +1535,31 @@ impl MonopressApp {
                                     );
                                 }
                                 ItemStatus::Queued | ItemStatus::Cancelled => {
-                                    let dur_s = item
-                                        .media
-                                        .as_ref()
-                                        .map(|m| format_duration(m.duration_sec))
-                                        .unwrap_or_else(|| "--:--".to_string());
+                                    let eff_dur =
+                                        est.as_ref().map(|e| e.effective_duration).unwrap_or(total_dur);
+                                    let dur_s = if is_trimmed {
+                                        format!(
+                                            "{} / {}",
+                                            format_duration(eff_dur),
+                                            format_duration(total_dur)
+                                        )
+                                    } else {
+                                        format_duration(total_dur)
+                                    };
                                     let codec_s = item
                                         .media
                                         .as_ref()
                                         .map(|m| m.video_codec.as_str())
                                         .unwrap_or("");
-                                    let size_str = match est.as_ref().and_then(|e| e.estimated_bytes) {
+                                    let size_str = match est.as_ref().and_then(|e| e.estimated_bytes)
+                                    {
+                                        Some(est_b) if item.file_size > 0 && item.edits.stream_copy => {
+                                            format!(
+                                                "{} → ~{} (COPY)",
+                                                format_bytes(item.file_size),
+                                                format_bytes(est_b)
+                                            )
+                                        }
                                         Some(est_b) if item.file_size > 0 => format!(
                                             "{} → ~{} ({})",
                                             format_bytes(item.file_size),
@@ -1281,17 +1579,56 @@ impl MonopressApp {
                                             .color(TEXT_SECONDARY),
                                     );
 
-                                    if matches!(item.status, ItemStatus::Cancelled) {
-                                        mini_tag(ui, lang.pick("ОТМЕНЕНО", "CANCELLED"));
-                                    } else if let Some(ref e) = est {
-                                        if e.already_smaller_than_target {
-                                            mini_tag(ui, lang.pick("≤ ЦЕЛИ", "≤ TARGET"));
-                                        } else if e.too_long_for_target {
-                                            mini_tag(ui, lang.pick("НИЗК. БИТРЕЙТ", "LOW BITRATE"));
-                                        } else if e.audio_auto_lowered {
-                                            mini_tag(ui, "AUDIO↓");
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if matches!(item.status, ItemStatus::Cancelled) {
+                                            mini_tag(ui, lang.pick("ОТМЕНА", "CANCELLED"));
+                                        } else if let Some(ref e) = est {
+                                            if let Some(tag) = e.auto_downscale_tag {
+                                                ui.label(
+                                                    RichText::new(tag)
+                                                        .font(FontId::new(
+                                                            9.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            } else if e.already_smaller_than_target {
+                                                ui.label(
+                                                    RichText::new(lang.pick("≤ ЦЕЛИ", "≤ TARGET"))
+                                                        .font(FontId::new(
+                                                            9.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            } else if e.too_long_for_target {
+                                                ui.label(
+                                                    RichText::new(lang.pick("НИЗК. БИТ.", "LOW BR"))
+                                                        .font(FontId::new(
+                                                            9.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            } else if e.audio_auto_lowered {
+                                                ui.label(
+                                                    RichText::new("AUDIO↓")
+                                                        .font(FontId::new(
+                                                            9.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            }
                                         }
-                                    }
+                                        if item.edits.mute && has_audio && !global_mute {
+                                            ui.label(
+                                                RichText::new("MUTE")
+                                                    .font(FontId::new(9.5, FontFamily::Monospace))
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                        }
+                                    });
                                 }
                                 ItemStatus::Encoding {
                                     pct,
@@ -1299,23 +1636,35 @@ impl MonopressApp {
                                     eta_sec,
                                     pass,
                                 } => {
-                                    let mut parts = vec![format!("{}%", (pct * 100.0).round() as u32)];
-                                    if let Some((p, total)) = pass {
-                                        parts.push(format!("P{}/{}", p, total));
-                                    }
-                                    if !speed.is_empty() {
-                                        parts.push(speed.clone());
-                                    }
-                                    if let Some(eta) = eta_sec {
-                                        parts.push(format!("ETA {}", format_duration(*eta)));
-                                    }
-                                    ui.label(
-                                        RichText::new(parts.join(" · "))
+                                    if speed == "RETRY" {
+                                        ui.label(
+                                            RichText::new(lang.pick(
+                                                "Подгонка под лимит...",
+                                                "Fitting to target limit...",
+                                            ))
                                             .font(FontId::new(10.5, FontFamily::Monospace))
                                             .color(TEXT_PRIMARY),
-                                    );
+                                        );
+                                    } else {
+                                        let mut parts =
+                                            vec![format!("{}%", (pct * 100.0).round() as u32)];
+                                        if let Some((p, total)) = pass {
+                                            parts.push(format!("P{}/{}", p, total));
+                                        }
+                                        if !speed.is_empty() {
+                                            parts.push(speed.clone());
+                                        }
+                                        if let Some(eta) = eta_sec {
+                                            parts.push(format!("ETA {}", format_duration(*eta)));
+                                        }
+                                        ui.label(
+                                            RichText::new(parts.join(" · "))
+                                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    }
                                 }
-                                ItemStatus::Done { out_size, .. } => {
+                                ItemStatus::Done { out_size } => {
                                     let txt = if item.file_size > 0 {
                                         format!(
                                             "{} → {} ({})",
@@ -1331,27 +1680,31 @@ impl MonopressApp {
                                             .font(FontId::new(10.5, FontFamily::Monospace))
                                             .color(TEXT_PRIMARY),
                                     );
-                                    mini_tag(ui, lang.pick("ГОТОВО", "DONE"));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        mini_tag(ui, lang.pick("ГОТОВО", "DONE"));
+                                    });
                                 }
                                 ItemStatus::Error { summary } => {
                                     ui.label(
-                                        RichText::new(truncate_chars(summary, 52))
+                                        RichText::new(truncate_chars(summary, 48))
                                             .font(FontId::new(10.5, FontFamily::Monospace))
                                             .color(TEXT_SECONDARY),
                                     );
-                                    mini_tag(ui, "ERR");
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        mini_tag(ui, "ERR");
+                                    });
                                 }
                             }
                         });
 
-                        // Row 3: Thin 3.5px monochrome progress bar
+                        // Row 3: Thin 3px monochrome progress bar
                         let (bar_pct, bar_col) = match &item.status {
                             ItemStatus::Encoding { pct, .. } => (*pct, TEXT_PRIMARY),
                             ItemStatus::Done { .. } => (1.0, TEXT_SECONDARY),
                             _ => (0.0, BAR_EMPTY),
                         };
                         let (bar_rect, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 3.5),
+                            Vec2::new(ui.available_width(), 3.0),
                             Sense::hover(),
                         );
                         ui.painter()
@@ -1364,6 +1717,11 @@ impl MonopressApp {
                             );
                             ui.painter()
                                 .rect_filled(fill_rect, Rounding::same(2.0), bar_col);
+                        }
+
+                        // Optional inline Trimmer Drawer (filmstrip + dual handles + Start/End + Stream Copy)
+                        if item.trim_expanded && !item_encoding && item.can_trim() {
+                            render_inline_trimmer(ui, ctx, item, lang);
                         }
 
                         // Optional inline FFmpeg log viewer
@@ -1399,6 +1757,13 @@ impl MonopressApp {
                 }
             });
 
+        if let Some((id, path, duration_sec)) = filmstrip_req {
+            let _ = self.worker.probe_tx.send(ProbeCmd::GenerateFilmstrip {
+                id,
+                path,
+                duration_sec,
+            });
+        }
         if let Some(id) = remove_id {
             let was_encoding = self
                 .queue
@@ -1406,8 +1771,9 @@ impl MonopressApp {
                 .find(|i| i.id == id)
                 .map(|i| i.is_encoding())
                 .unwrap_or(false);
-            self.worker.control.cancel_or_skip_item(id);
-            if !was_encoding {
+            if was_encoding {
+                self.worker.control.cancel_item(id);
+            } else {
                 self.queue.retain(|i| i.id != id);
             }
         }
@@ -1416,195 +1782,178 @@ impl MonopressApp {
         }
     }
 
+    /// Clean Design 2C bottom panel: 3 uniform preset cards (`Discord`, `Telegram`, `Custom`)
+    /// + single CTA row (`● NVENC` / `○ CPU` + `Compress (N)`).
     fn render_bottom_panel(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
-        let is_encoding = self.worker.control.is_encoding();
+        let is_encoding = self.batch_active || self.worker.control.is_encoding();
         let ready_count = self.queue.iter().filter(|i| i.is_ready_to_compress()).count();
         let mut dirty = false;
 
         egui::TopBottomPanel::bottom("monopress_bottom")
             .frame(
                 Frame::none()
-                    .fill(BG_CANVAS)
-                    .inner_margin(Margin::symmetric(14.0, 10.0))
+                    .fill(Color32::from_rgb(11, 11, 14))
+                    .inner_margin(Margin::symmetric(14.0, 11.0))
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.spacing_mut().item_spacing.y = 9.0;
 
-                // Row 1: Mode switcher
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if mode_tab(
-                        ui,
-                        lang.pick("Размер (MB)", "Target Size"),
-                        self.config.mode == CompressMode::TargetSize,
-                    ) {
-                        self.config.mode = CompressMode::TargetSize;
-                        dirty = true;
-                    }
-                    if mode_tab(
-                        ui,
-                        lang.pick("Качество", "Quality"),
-                        self.config.mode == CompressMode::Quality,
-                    ) {
-                        self.config.mode = CompressMode::Quality;
-                        dirty = true;
-                    }
-                    if mode_tab(
-                        ui,
-                        lang.pick("Доля (%)", "Ratio (%)"),
-                        self.config.mode == CompressMode::Ratio,
-                    ) {
-                        self.config.mode = CompressMode::Ratio;
-                        dirty = true;
-                    }
-                });
+                let is_ds = self.config.is_discord_preset();
+                let is_tg = self.config.is_telegram_preset();
+                let is_custom = !is_ds && !is_tg;
 
-                // Row 2: Mode-specific compact controls
-                match self.config.mode {
-                    CompressMode::TargetSize => {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let edit = egui::TextEdit::singleline(&mut self.target_mb_text)
-                                .font(FontId::new(12.0, FontFamily::Monospace))
-                                .desired_width(54.0)
-                                .margin(Vec2::new(6.0, 4.0));
-                            let resp = ui.add(edit);
-                            if resp.changed() {
-                                let clean = self.target_mb_text.replace(',', ".");
-                                if let Ok(v) = clean.trim().parse::<f64>() {
-                                    if v.is_finite() && v >= 0.5 && v <= 100_000.0 {
-                                        self.config.target_mb = v;
+                // Row 1: 3 uniform preset cards
+                ui.columns(3, |cols| {
+                    // Card 1: Discord (10 MB · H.264)
+                    if preset_card(
+                        &mut cols[0],
+                        "Discord",
+                        "10 MB · H.264",
+                        is_ds,
+                        lang.pick(
+                            "10 MB · H.264 — гарантированное воспроизведение в чате Discord",
+                            "10 MB · H.264 — guaranteed inline playback in Discord",
+                        ),
+                    ) {
+                        self.config.apply_discord_preset();
+                        self.sync_custom_val_text();
+                        dirty = true;
+                    }
+
+                    // Card 2: Telegram (50 MB · H.265)
+                    if preset_card(
+                        &mut cols[1],
+                        "Telegram",
+                        "50 MB · H.265",
+                        is_tg,
+                        lang.pick(
+                            "50 MB · H.265 — чёткие клипы для Telegram (с Mute = GIF)",
+                            "50 MB · H.265 — crisp Telegram clips (with Mute = auto-GIF)",
+                        ),
+                    ) {
+                        self.config.apply_telegram_preset();
+                        self.sync_custom_val_text();
+                        dirty = true;
+                    }
+
+                    // Card 3: Custom (inline editable MB / CRF / %)
+                    let custom_fill = if is_custom {
+                        Color32::from_rgb(23, 23, 29)
+                    } else {
+                        Color32::from_rgb(15, 15, 19)
+                    };
+                    let custom_stroke = if is_custom {
+                        Color32::from_rgb(228, 228, 231)
+                    } else {
+                        Color32::from_rgb(30, 30, 36)
+                    };
+                    Frame::none()
+                        .fill(custom_fill)
+                        .stroke(Stroke::new(1.0_f32, custom_stroke))
+                        .rounding(Rounding::same(9.0))
+                        .inner_margin(Margin::symmetric(9.0, 7.0))
+                        .show(&mut cols[2], |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_min_height(34.0);
+                            ui.spacing_mut().item_spacing.y = 3.0;
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(lang.pick("Свой", "Custom"))
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(if is_custom {
+                                            TEXT_PRIMARY
+                                        } else {
+                                            Color32::from_rgb(228, 228, 231)
+                                        })
+                                        .strong(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let toggle_lbl = match self.config.mode {
+                                        CompressMode::TargetSize => "MB ⇄",
+                                        CompressMode::Quality => "CRF ⇄",
+                                        CompressMode::Ratio => "% ⇄",
+                                    };
+                                    if subtle_link_btn(ui, toggle_lbl) {
+                                        self.config.mode = match self.config.mode {
+                                            CompressMode::TargetSize => CompressMode::Quality,
+                                            CompressMode::Quality => CompressMode::TargetSize,
+                                            CompressMode::Ratio => CompressMode::TargetSize,
+                                        };
+                                        self.sync_custom_val_text();
                                         dirty = true;
                                     }
-                                }
-                            }
-                            if resp.lost_focus() {
-                                self.target_mb_text = format_mb_input(self.config.target_mb);
-                            }
-                            ui.label(
-                                RichText::new("MB")
-                                    .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.add_space(2.0);
-                            for preset in [10.0_f64, 25.0, 50.0, 100.0] {
-                                let active = (self.config.target_mb - preset).abs() < 0.01;
-                                if pill_toggle(ui, &format!("{} MB", preset as u32), active) {
-                                    self.config.target_mb = preset;
-                                    self.target_mb_text = format_mb_input(preset);
-                                    dirty = true;
-                                }
-                            }
-                        });
-                    }
-                    CompressMode::Quality => {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                RichText::new(format!("CRF {}", self.config.crf))
-                                    .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY),
-                            );
-                            let slider = egui::Slider::new(&mut self.config.crf, 18..=34)
-                                .show_value(false);
-                            if ui.add_sized([120.0, 18.0], slider).changed() {
-                                dirty = true;
-                            }
-                            for sp in [SpeedPreset::Fast, SpeedPreset::Balanced, SpeedPreset::Small]
-                            {
-                                if pill_toggle(ui, sp.label(lang), self.config.speed == sp) {
-                                    self.config.speed = sp;
-                                    dirty = true;
-                                }
-                            }
-                        });
-                    }
-                    CompressMode::Ratio => {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                RichText::new(lang.pick("Доля от исходного:", "Of original:"))
-                                    .font(FontId::new(11.0, FontFamily::Proportional))
-                                    .color(TEXT_MUTED),
-                            );
-                            for pct in [25u32, 50, 75] {
-                                if pill_toggle(
-                                    ui,
-                                    &format!("{}%", pct),
-                                    self.config.ratio_pct == pct,
-                                ) {
-                                    self.config.ratio_pct = pct;
-                                    dirty = true;
-                                }
-                            }
-                        });
-                    }
-                }
+                                });
+                            });
 
-                // Row 3: Active tags summary (shown cleanly once instead of per card)
-                let resolved = self.encoders.resolve(self.config.codec, self.config.use_gpu);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    mini_tag(ui, self.config.codec.label());
-                    mini_tag(ui, resolved.backend_tag);
-                    let is_size_mode =
-                        matches!(self.config.mode, CompressMode::TargetSize | CompressMode::Ratio);
-                    if is_size_mode && self.config.two_pass {
-                        if resolved.gpu_vendor.is_none()
-                            && matches!(self.config.codec, VideoCodec::H264 | VideoCodec::H265)
-                        {
-                            mini_tag(ui, "2-PASS");
-                        } else if resolved.gpu_vendor == Some(crate::encoder::GpuVendor::Nvenc) {
-                            mini_tag(ui, "MULTIPASS");
-                        }
-                    }
-                    if self.config.scale != ScaleOption::Keep {
-                        mini_tag(ui, self.config.scale.label());
-                    }
-                    if self.config.fps != FpsOption::Keep {
-                        mini_tag(ui, &format!("{}FPS", self.config.fps.label()));
-                    }
-                    if self.config.audio == AudioOption::Mute {
-                        mini_tag(ui, "MUTE");
-                    } else if self.config.audio == AudioOption::Copy {
-                        mini_tag(ui, "AUDIO COPY");
-                    }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let edit = egui::TextEdit::singleline(&mut self.custom_val_text)
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .desired_width(44.0)
+                                    .margin(Vec2::new(5.0, 2.0));
+                                let resp = ui.add(edit);
+
+                                if resp.changed() {
+                                    let clean = self.custom_val_text.replace(',', ".");
+                                    match self.config.mode {
+                                        CompressMode::TargetSize => {
+                                            if let Ok(v) = clean.trim().parse::<f64>() {
+                                                if v.is_finite() && (0.5..=100_000.0).contains(&v) {
+                                                    self.config.target_mb = v;
+                                                    dirty = true;
+                                                }
+                                            }
+                                        }
+                                        CompressMode::Quality => {
+                                            if let Ok(v) = clean.trim().parse::<u32>() {
+                                                if (18..=34).contains(&v) {
+                                                    self.config.crf = v;
+                                                    dirty = true;
+                                                }
+                                            }
+                                        }
+                                        CompressMode::Ratio => {
+                                            if let Ok(v) = clean.trim().parse::<u32>() {
+                                                if [25, 50, 75].contains(&v) {
+                                                    self.config.ratio_pct = v;
+                                                    dirty = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if resp.lost_focus() {
+                                    self.sync_custom_val_text();
+                                }
+
+                                let unit = match self.config.mode {
+                                    CompressMode::TargetSize => "MB",
+                                    CompressMode::Quality => "CRF",
+                                    CompressMode::Ratio => "%",
+                                };
+                                ui.label(
+                                    RichText::new(unit)
+                                        .font(FontId::new(10.5, FontFamily::Monospace))
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
                 });
 
-                // Row 4: GPU/CPU toggle + primary Compress (N) / Cancel button
+                // Row 2: Compact GPU/CPU pill + primary Compress / Cancel CTA
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
                     let has_gpu = self.encoders.has_any_gpu();
-                    let gpu_label = if self.config.use_gpu && has_gpu {
-                        format!("GPU · {}", self.encoders.best_gpu_tag().unwrap_or("HW"))
-                    } else {
-                        "CPU".to_string()
-                    };
                     let gpu_active = self.config.use_gpu && has_gpu;
-                    let gpu_btn = egui::Button::new(
-                        RichText::new(gpu_label)
-                            .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(if gpu_active {
-                                TEXT_PRIMARY
-                            } else {
-                                TEXT_SECONDARY
-                            }),
-                    )
-                    .fill(if gpu_active { BG_HOVER } else { BG_SURFACE })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if gpu_active {
-                            BORDER_STRONG
-                        } else {
-                            BORDER_SUBTLE
-                        },
-                    ))
-                    .rounding(Rounding::same(8.0))
-                    .min_size(Vec2::new(104.0, 34.0));
-
+                    let engine_label = if gpu_active {
+                        self.encoders.best_gpu_tag().unwrap_or("GPU")
+                    } else {
+                        "CPU"
+                    };
                     let gpu_tip = if !has_gpu && self.encoders.probed {
                         lang.pick(
                             "Аппаратные GPU-энкодеры не обнаружены",
@@ -1613,8 +1962,13 @@ impl MonopressApp {
                     } else {
                         lang.pick("Переключить GPU / CPU", "Toggle GPU / CPU encoding")
                     };
-                    if ui.add_enabled(has_gpu && !is_encoding, gpu_btn).on_hover_text(gpu_tip).clicked()
-                    {
+                    if gpu_pill_button(
+                        ui,
+                        engine_label,
+                        gpu_active,
+                        has_gpu && !is_encoding,
+                        gpu_tip,
+                    ) {
                         self.config.use_gpu = !self.config.use_gpu;
                         dirty = true;
                     }
@@ -1630,7 +1984,7 @@ impl MonopressApp {
                         .fill(BG_SURFACE)
                         .stroke(Stroke::new(1.2_f32, TEXT_PRIMARY))
                         .rounding(Rounding::same(8.0))
-                        .min_size(Vec2::new(cta_w, 34.0));
+                        .min_size(Vec2::new(cta_w, 36.0));
                         if ui.add(cancel_btn).clicked() {
                             self.worker.control.cancel_all();
                         }
@@ -1657,7 +2011,7 @@ impl MonopressApp {
                             },
                         ))
                         .rounding(Rounding::same(8.0))
-                        .min_size(Vec2::new(cta_w, 34.0));
+                        .min_size(Vec2::new(cta_w, 36.0));
                         if ui.add_enabled(can_start, cta_btn).clicked() {
                             self.start_compression();
                         }
@@ -1704,13 +2058,11 @@ impl eframe::App for MonopressApp {
             return;
         }
 
-        // OS window close (Alt+F4, taskbar close, monohub WM_CLOSE) -> clean quit with ffmpeg kill + partial cleanup
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
             self.cleanup_for_exit();
             return;
         }
 
-        // Handle Drag & Drop anywhere on the window
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
             let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
@@ -1788,7 +2140,6 @@ impl eframe::App for MonopressApp {
             return;
         }
 
-        // Expire toast after 3.2s
         let mut toast_repaint_in: Option<Duration> = None;
         if let Some((_, t)) = &self.status_toast {
             let elapsed = t.elapsed();
@@ -1834,7 +2185,6 @@ impl eframe::App for MonopressApp {
             toast_overlay(ctx, "monopress_toast", msg);
         }
 
-        // Zero-CPU idle repaint scheduling: only wake for startup/reveal/toast expiry
         if self.pending_reveal {
             ctx.request_repaint();
             wake_hidden_hwnd(self.hwnd);
@@ -1854,8 +2204,633 @@ impl eframe::App for MonopressApp {
 }
 
 // ---------------------------------------------------------------------------
-// Minimalist monochrome UI helpers
+// Inline Trimmer Drawer (6-frame filmstrip + dual range handles + time inputs)
 // ---------------------------------------------------------------------------
+
+fn render_inline_trimmer(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    item: &mut QueueItem,
+    lang: crate::i18n::Lang,
+) {
+    let total = item.total_duration();
+    if total < MIN_TRIM_DURATION_SEC {
+        return;
+    }
+    let show_h = total >= 3600.0;
+    let mut start = item
+        .edits
+        .trim_start
+        .unwrap_or(0.0)
+        .clamp(0.0, (total - MIN_TRIM_DURATION_SEC).max(0.0));
+    let mut end = item
+        .edits
+        .trim_end
+        .unwrap_or(total)
+        .clamp((start + MIN_TRIM_DURATION_SEC).min(total), total);
+
+    ui.add_space(4.0);
+    ui.painter().hline(
+        ui.available_rect_before_wrap().x_range(),
+        ui.cursor().top(),
+        Stroke::new(1.0_f32, Color32::from_rgb(27, 27, 34)),
+    );
+    ui.add_space(6.0);
+
+    // 1. Filmstrip timeline + dual-handle range slider
+    let track_h = 38.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), track_h),
+        Sense::click_and_drag(),
+    );
+    let painter = ui.painter();
+
+    painter.rect(
+        rect,
+        Rounding::same(6.0),
+        Color32::from_rgb(10, 10, 13),
+        Stroke::new(1.0_f32, Color32::from_rgb(39, 39, 46)),
+    );
+
+    let inner = rect.shrink(1.0);
+    if let Some(ref tex) = item.filmstrip_tex {
+        painter.image(
+            tex.id(),
+            inner,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        // Subtle 6-tile placeholder while FFmpeg extracts frames (~180ms)
+        let tile_w = inner.width() / 6.0;
+        for i in 0..6 {
+            let x = inner.left() + i as f32 * tile_w;
+            let shade = 16 + ((i as u8 * 3) % 8);
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(x + 0.5, inner.top()), Vec2::new(tile_w - 1.0, inner.height())),
+                Rounding::ZERO,
+                Color32::from_rgb(shade, shade, shade + 3),
+            );
+        }
+    }
+
+    // Handle pointer interaction (drag nearest handle; lock side for entire drag)
+    let drag_id = Id::new(("trim_drag_side", item.id));
+    let mut changed = false;
+
+    if resp.drag_started() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0) as f64;
+            let t = frac * total;
+            let side: u8 = if (t - start).abs() <= (t - end).abs() {
+                1
+            } else {
+                2
+            };
+            ctx.data_mut(|d| d.insert_temp(drag_id, side));
+            if side == 1 {
+                start = t.clamp(0.0, (end - MIN_TRIM_DURATION_SEC).max(0.0));
+            } else {
+                end = t.clamp((start + MIN_TRIM_DURATION_SEC).min(total), total);
+            }
+            changed = true;
+        }
+    } else if resp.dragged() {
+        if let (Some(pos), Some(side)) = (
+            resp.interact_pointer_pos(),
+            ctx.data(|d| d.get_temp::<u8>(drag_id)),
+        ) {
+            let frac = ((pos.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0) as f64;
+            let t = frac * total;
+            if side == 1 {
+                start = t.clamp(0.0, (end - MIN_TRIM_DURATION_SEC).max(0.0));
+            } else {
+                end = t.clamp((start + MIN_TRIM_DURATION_SEC).min(total), total);
+            }
+            changed = true;
+        }
+    }
+    if resp.drag_stopped() {
+        ctx.data_mut(|d| d.remove::<u8>(drag_id));
+    }
+    if resp.hovered() || resp.dragged() {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+
+    // Paint dimmed masks outside [start, end], white selection frame, and handles
+    let x_l = inner.left() + (start / total) as f32 * inner.width();
+    let x_r = inner.left() + (end / total) as f32 * inner.width();
+    let dim = Color32::from_black_alpha(180);
+
+    if x_l > inner.left() {
+        painter.rect_filled(
+            Rect::from_min_max(inner.min, Pos2::new(x_l, inner.bottom())),
+            Rounding::ZERO,
+            dim,
+        );
+    }
+    if x_r < inner.right() {
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(x_r, inner.top()), inner.max),
+            Rounding::ZERO,
+            dim,
+        );
+    }
+
+    // Top & bottom selection border
+    painter.line_segment(
+        [Pos2::new(x_l, inner.top() + 1.0), Pos2::new(x_r, inner.top() + 1.0)],
+        Stroke::new(2.0_f32, TEXT_PRIMARY),
+    );
+    painter.line_segment(
+        [Pos2::new(x_l, inner.bottom() - 1.0), Pos2::new(x_r, inner.bottom() - 1.0)],
+        Stroke::new(2.0_f32, TEXT_PRIMARY),
+    );
+
+    // Left & right handles
+    let hw = 8.0;
+    for (hx, is_left) in [(x_l, true), (x_r, false)] {
+        let hrect = if is_left {
+            Rect::from_min_max(
+                Pos2::new((hx - hw * 0.5).max(rect.left()), rect.top()),
+                Pos2::new((hx + hw * 0.5).min(rect.right()), rect.bottom()),
+            )
+        } else {
+            Rect::from_min_max(
+                Pos2::new((hx - hw * 0.5).max(rect.left()), rect.top()),
+                Pos2::new((hx + hw * 0.5).min(rect.right()), rect.bottom()),
+            )
+        };
+        painter.rect_filled(hrect, Rounding::same(3.0), TEXT_PRIMARY);
+        painter.line_segment(
+            [
+                Pos2::new(hrect.center().x, hrect.center().y - 6.0),
+                Pos2::new(hrect.center().x, hrect.center().y + 6.0),
+            ],
+            Stroke::new(1.4_f32, BG_CANVAS),
+        );
+    }
+
+    if changed {
+        apply_trim_bounds(item, start, end, total);
+    }
+
+    ui.add_space(5.0);
+
+    // 2. Manual Start / End inputs (with mouse-wheel fine tuning) + Duration + Reset
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+
+        let wheel_tip = lang.pick(
+            "Колесо мыши: ±1с (Shift ±0.1с, Ctrl ±5с)",
+            "Mouse wheel: ±1s (Shift ±0.1s, Ctrl ±5s)",
+        );
+
+        let start_edit = egui::TextEdit::singleline(&mut item.trim_start_text)
+            .font(FontId::new(10.5, FontFamily::Monospace))
+            .desired_width(if show_h { 64.0 } else { 50.0 })
+            .margin(Vec2::new(5.0, 2.0));
+        let r_start = ui.add(start_edit).on_hover_text(format!(
+            "{} · {}",
+            lang.trim_start_lbl(),
+            wheel_tip
+        ));
+
+        if r_start.hovered() {
+            let delta = wheel_time_step(ctx);
+            if delta.abs() > 0.0 {
+                let next_s = (start + delta).clamp(0.0, (end - MIN_TRIM_DURATION_SEC).max(0.0));
+                apply_trim_bounds(item, next_s, end, total);
+                start = next_s;
+            }
+        }
+        if r_start.lost_focus() || (r_start.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter)))
+        {
+            if let Some(parsed) = parse_timecode(&item.trim_start_text) {
+                if parsed < end - MIN_TRIM_DURATION_SEC + 1e-6 && parsed >= 0.0 {
+                    apply_trim_bounds(item, parsed, end, total);
+                    start = parsed;
+                } else {
+                    item.sync_trim_texts();
+                }
+            } else {
+                item.sync_trim_texts();
+            }
+        }
+
+        ui.label(
+            RichText::new("–")
+                .font(FontId::new(10.5, FontFamily::Monospace))
+                .color(TEXT_MUTED),
+        );
+
+        let end_edit = egui::TextEdit::singleline(&mut item.trim_end_text)
+            .font(FontId::new(10.5, FontFamily::Monospace))
+            .desired_width(if show_h { 64.0 } else { 50.0 })
+            .margin(Vec2::new(5.0, 2.0));
+        let r_end = ui
+            .add(end_edit)
+            .on_hover_text(format!("{} · {}", lang.trim_end_lbl(), wheel_tip));
+
+        if r_end.hovered() {
+            let delta = wheel_time_step(ctx);
+            if delta.abs() > 0.0 {
+                let next_e = (end + delta).clamp((start + MIN_TRIM_DURATION_SEC).min(total), total);
+                apply_trim_bounds(item, start, next_e, total);
+                end = next_e;
+            }
+        }
+        if r_end.lost_focus() || (r_end.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter))) {
+            if let Some(parsed) = parse_timecode(&item.trim_end_text) {
+                if parsed > start + MIN_TRIM_DURATION_SEC - 1e-6 && parsed <= total + 0.05 {
+                    let clamped_e = parsed.min(total);
+                    apply_trim_bounds(item, start, clamped_e, total);
+                    end = clamped_e;
+                } else {
+                    item.sync_trim_texts();
+                }
+            } else {
+                item.sync_trim_texts();
+            }
+        }
+
+        let eff = (end - start).max(MIN_TRIM_DURATION_SEC);
+        ui.label(
+            RichText::new(format!(
+                "{}: {}",
+                lang.trim_total_lbl(),
+                format_timecode(eff, show_h)
+            ))
+            .font(FontId::new(10.5, FontFamily::Monospace))
+            .color(TEXT_SECONDARY),
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if subtle_link_btn(ui, lang.trim_reset_lbl()) {
+                item.edits.trim_start = None;
+                item.edits.trim_end = None;
+                item.sync_trim_texts();
+                item.on_edited();
+            }
+        });
+    });
+
+    ui.add_space(3.0);
+
+    // 3. Fast lossless stream copy option (`-c copy`)
+    if ui
+        .checkbox(
+            &mut item.edits.stream_copy,
+            RichText::new(lang.stream_copy_lbl())
+                .font(FontId::new(10.5, FontFamily::Proportional))
+                .color(TEXT_MUTED),
+        )
+        .on_hover_text(lang.pick(
+            "Мгновенная обрезка (-c copy) без сжатия и потери качества (точность по ключевым кадрам)",
+            "Instant lossless trim (-c copy) without re-encoding (keyframe-aligned)",
+        ))
+        .changed()
+    {
+        item.on_edited();
+    }
+}
+
+fn apply_trim_bounds(item: &mut QueueItem, start: f64, end: f64, total: f64) {
+    let start_c = start.clamp(0.0, (total - MIN_TRIM_DURATION_SEC).max(0.0));
+    let end_c = end.clamp((start_c + MIN_TRIM_DURATION_SEC).min(total), total);
+    if start_c <= 0.01 && (total - end_c) <= 0.01 {
+        item.edits.trim_start = None;
+        item.edits.trim_end = None;
+    } else {
+        item.edits.trim_start = Some((start_c * 10.0).round() / 10.0);
+        item.edits.trim_end = Some((end_c * 10.0).round() / 10.0);
+    }
+    item.sync_trim_texts();
+    item.on_edited();
+}
+
+fn wheel_time_step(ctx: &egui::Context) -> f64 {
+    let (scroll_y, mods) = ctx.input(|i| (i.raw_scroll_delta.y, i.modifiers));
+    if scroll_y.abs() < 0.5 {
+        return 0.0;
+    }
+    let dir = if scroll_y > 0.0 { 1.0 } else { -1.0 };
+    let step = if mods.ctrl {
+        5.0
+    } else if mods.shift {
+        0.1
+    } else {
+        1.0
+    };
+    dir * step
+}
+
+// ---------------------------------------------------------------------------
+// Minimalist Monochrome Glass UI helpers (Design 2C + ghost vector icons)
+// ---------------------------------------------------------------------------
+
+fn preset_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    active: bool,
+    tooltip: &str,
+) -> bool {
+    let desired = Vec2::new(ui.available_width(), 48.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = resp.hovered();
+
+    let fill = if active {
+        Color32::from_rgb(23, 23, 29)
+    } else if hovered {
+        Color32::from_rgb(21, 21, 27)
+    } else {
+        Color32::from_rgb(15, 15, 19)
+    };
+    let stroke = if active {
+        Color32::from_rgb(228, 228, 231)
+    } else if hovered {
+        Color32::from_rgb(50, 50, 60)
+    } else {
+        Color32::from_rgb(30, 30, 36)
+    };
+
+    let p = ui.painter();
+    p.rect(rect, Rounding::same(9.0), fill, Stroke::new(1.0_f32, stroke));
+    if active {
+        p.circle_filled(
+            Pos2::new(rect.right() - 10.0, rect.top() + 13.0),
+            2.5,
+            TEXT_PRIMARY,
+        );
+    }
+    p.text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
+        Align2::LEFT_TOP,
+        title,
+        FontId::new(12.0, FontFamily::Proportional),
+        if active {
+            TEXT_PRIMARY
+        } else {
+            Color32::from_rgb(228, 228, 231)
+        },
+    );
+    p.text(
+        Pos2::new(rect.left() + 10.0, rect.bottom() - 9.0),
+        Align2::LEFT_BOTTOM,
+        subtitle,
+        FontId::new(10.0, FontFamily::Monospace),
+        if active { TEXT_SECONDARY } else { TEXT_MUTED },
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+        .clicked()
+}
+
+fn gpu_pill_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let desired = Vec2::new(90.0, 36.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let hovered = enabled && resp.hovered();
+
+    let fill = if hovered {
+        Color32::from_rgb(28, 28, 35)
+    } else {
+        Color32::from_rgb(20, 20, 25)
+    };
+    let stroke = if hovered {
+        Color32::from_rgb(63, 63, 74)
+    } else {
+        Color32::from_rgb(39, 39, 47)
+    };
+
+    let p = ui.painter();
+    p.rect(rect, Rounding::same(8.0), fill, Stroke::new(1.0_f32, stroke));
+
+    let dot_col = if active {
+        TEXT_PRIMARY
+    } else {
+        Color32::from_rgb(82, 82, 91)
+    };
+    p.circle_filled(Pos2::new(rect.left() + 16.0, rect.center().y), 3.0, dot_col);
+    p.text(
+        Pos2::new(rect.left() + 26.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(11.0, FontFamily::Monospace),
+        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+    );
+
+    let r = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    r.on_hover_text(tooltip).clicked() && enabled
+}
+
+fn ghost_text_btn(
+    ui: &mut egui::Ui,
+    text: &str,
+    font_size: f32,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let w = if text.len() > 2 { 30.0 } else { 24.0 };
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), sense);
+    let hovered = enabled && resp.hovered();
+
+    let p = ui.painter();
+    if active {
+        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(34, 34, 42));
+    } else if hovered {
+        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
+    }
+
+    let col = if !enabled {
+        Color32::from_rgb(56, 56, 64)
+    } else if active || hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(font_size, FontFamily::Monospace),
+        col,
+    );
+
+    let r = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    r.on_hover_text(tooltip).clicked() && enabled
+}
+
+fn scissors_icon_btn(ui: &mut egui::Ui, active: bool, enabled: bool, tooltip: &str) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), sense);
+    let hovered = enabled && resp.hovered();
+    let p = ui.painter();
+    if active {
+        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(34, 34, 42));
+    } else if hovered {
+        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
+    }
+    let col = if !enabled {
+        Color32::from_rgb(56, 56, 64)
+    } else if active || hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    let c = rect.center();
+    let st = Stroke::new(1.3_f32, col);
+    // Two handle rings on left + crossed blades to right
+    p.circle_stroke(Pos2::new(c.x - 4.0, c.y - 3.6), 2.1, st);
+    p.circle_stroke(Pos2::new(c.x - 4.0, c.y + 3.6), 2.1, st);
+    p.line_segment(
+        [Pos2::new(c.x - 2.1, c.y + 2.2), Pos2::new(c.x + 5.5, c.y - 4.5)],
+        st,
+    );
+    p.line_segment(
+        [Pos2::new(c.x - 2.1, c.y - 2.2), Pos2::new(c.x + 5.5, c.y + 4.5)],
+        st,
+    );
+
+    let r = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    r.on_hover_text(tooltip).clicked() && enabled
+}
+
+fn speaker_icon_btn(
+    ui: &mut egui::Ui,
+    muted: bool,
+    accent_active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), sense);
+    let hovered = enabled && resp.hovered();
+    let p = ui.painter();
+    if accent_active {
+        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(34, 34, 42));
+    } else if hovered {
+        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
+    }
+    let col = if !enabled {
+        Color32::from_rgb(56, 56, 64)
+    } else if accent_active || hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    let c = rect.center();
+    let st = Stroke::new(1.3_f32, col);
+    // Speaker body + cone
+    let cone = vec![
+        Pos2::new(c.x - 5.5, c.y - 2.0),
+        Pos2::new(c.x - 2.8, c.y - 2.0),
+        Pos2::new(c.x + 0.4, c.y - 4.6),
+        Pos2::new(c.x + 0.4, c.y + 4.6),
+        Pos2::new(c.x - 2.8, c.y + 2.0),
+        Pos2::new(c.x - 5.5, c.y + 2.0),
+    ];
+    p.add(egui::Shape::closed_line(cone, st));
+    if muted {
+        p.line_segment(
+            [Pos2::new(c.x + 2.6, c.y - 2.4), Pos2::new(c.x + 6.4, c.y + 2.4)],
+            st,
+        );
+        p.line_segment(
+            [Pos2::new(c.x + 6.4, c.y - 2.4), Pos2::new(c.x + 2.6, c.y + 2.4)],
+            st,
+        );
+    } else {
+        p.line_segment(
+            [Pos2::new(c.x + 3.0, c.y - 2.2), Pos2::new(c.x + 3.0, c.y + 2.2)],
+            st,
+        );
+        p.line_segment(
+            [Pos2::new(c.x + 5.2, c.y - 3.8), Pos2::new(c.x + 5.2, c.y + 3.8)],
+            st,
+        );
+    }
+
+    let r = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    r.on_hover_text(tooltip).clicked() && enabled
+}
+
+fn copy_file_icon_btn(ui: &mut egui::Ui, tooltip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    if hovered {
+        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
+    }
+    let col = if hovered { TEXT_PRIMARY } else { TEXT_MUTED };
+    let st = Stroke::new(1.25_f32, col);
+    let c = rect.center();
+    // Back sheet
+    p.rect_stroke(
+        Rect::from_min_size(Pos2::new(c.x - 4.8, c.y - 5.0), Vec2::new(6.8, 7.6)),
+        Rounding::same(1.5),
+        st,
+    );
+    // Front sheet
+    let front = Rect::from_min_size(Pos2::new(c.x - 1.8, c.y - 2.2), Vec2::new(6.8, 7.6));
+    p.rect_filled(
+        front,
+        Rounding::same(1.5),
+        if hovered {
+            Color32::from_rgb(28, 28, 34)
+        } else {
+            BG_CARD
+        },
+    );
+    p.rect_stroke(front, Rounding::same(1.5), st);
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+        .clicked()
+}
+
+fn subtle_link_btn(ui: &mut egui::Ui, text: &str) -> bool {
+    let font = FontId::new(10.5, FontFamily::Monospace);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(4.0, 2.0), Sense::click());
+    let col = if resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    ui.painter()
+        .galley(rect.min + Vec2::new(2.0, 1.0), galley, col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
 
 fn setting_label(ui: &mut egui::Ui, text: &str) {
     ui.add_sized(
@@ -1866,22 +2841,6 @@ fn setting_label(ui: &mut egui::Ui, text: &str) {
                 .color(TEXT_MUTED),
         ),
     );
-}
-
-fn mode_tab(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(FontId::new(11.0, FontFamily::Proportional))
-            .color(if active { BG_CANVAS } else { TEXT_SECONDARY }),
-    )
-    .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
-    .stroke(Stroke::new(
-        1.0_f32,
-        if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
-    ))
-    .rounding(Rounding::same(6.0))
-    .min_size(Vec2::new(0.0, 24.0));
-    ui.add(btn).clicked()
 }
 
 fn pill_toggle(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
@@ -1913,48 +2872,27 @@ fn pill_button(ui: &mut egui::Ui, label: &str) -> bool {
     ui.add(btn).clicked()
 }
 
-fn card_action_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> bool {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(FontId::new(9.5, FontFamily::Monospace))
-            .color(TEXT_SECONDARY),
-    )
-    .fill(BG_SURFACE)
-    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-    .rounding(Rounding::same(4.0))
-    .min_size(Vec2::new(22.0, 20.0));
-    ui.add(btn).on_hover_text(tooltip).clicked()
-}
-
 fn gear_icon_button(ui: &mut egui::Ui, active: bool, tooltip: &str) -> bool {
-    let size = Vec2::new(26.0, 24.0);
+    let size = Vec2::splat(24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
-    let fill = if active {
-        TEXT_PRIMARY
-    } else if hovered {
-        BG_HOVER
-    } else {
-        BG_SURFACE
-    };
-    let stroke_col = if active {
-        TEXT_PRIMARY
-    } else if hovered {
-        BORDER_STRONG
-    } else {
-        BORDER_SUBTLE
-    };
-    let fg = if active { BG_CANVAS } else { TEXT_SECONDARY };
-
     let p = ui.painter();
-    p.rect(rect, Rounding::same(6.0), fill, Stroke::new(1.0_f32, stroke_col));
+    if active {
+        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(34, 34, 42));
+    } else if hovered {
+        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
+    }
+    let fg = if active || hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
 
-    // Crisp vector gear (ring + 6 teeth)
     let c = rect.center();
-    let r_inner = 3.2_f32;
-    let r_tooth_in = 4.2_f32;
-    let r_tooth_out = 6.2_f32;
-    p.circle_stroke(c, r_inner, Stroke::new(1.5_f32, fg));
+    let r_inner = 3.0_f32;
+    let r_tooth_in = 4.0_f32;
+    let r_tooth_out = 6.0_f32;
+    p.circle_stroke(c, r_inner, Stroke::new(1.4_f32, fg));
     for i in 0..6 {
         let ang = (i as f32) * std::f32::consts::TAU / 6.0;
         let dx = ang.cos();
@@ -1964,11 +2902,21 @@ fn gear_icon_button(ui: &mut egui::Ui, active: bool, tooltip: &str) -> bool {
                 Pos2::new(c.x + dx * r_tooth_in, c.y + dy * r_tooth_in),
                 Pos2::new(c.x + dx * r_tooth_out, c.y + dy * r_tooth_out),
             ],
-            Stroke::new(1.8_f32, fg),
+            Stroke::new(1.7_f32, fg),
         );
     }
 
-    resp.on_hover_text(tooltip).clicked()
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+        .clicked()
+}
+
+fn format_custom_mode_val(cfg: &AppConfig) -> String {
+    match cfg.mode {
+        CompressMode::TargetSize => format_mb_input(cfg.target_mb),
+        CompressMode::Quality => cfg.crf.to_string(),
+        CompressMode::Ratio => cfg.ratio_pct.to_string(),
+    }
 }
 
 fn paint_compress_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
@@ -1977,7 +2925,6 @@ fn paint_compress_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
     let h = rect.height();
     let st = Stroke::new(2.0_f32, color);
 
-    // Center compressed line
     painter.line_segment(
         [
             Pos2::new(rect.left() + w * 0.22, c.y),
@@ -1985,7 +2932,6 @@ fn paint_compress_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
         ],
         st,
     );
-    // Top downward chevron
     painter.line_segment(
         [
             Pos2::new(rect.left() + w * 0.30, rect.top() + h * 0.18),
@@ -2000,7 +2946,6 @@ fn paint_compress_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
         ],
         st,
     );
-    // Bottom upward chevron
     painter.line_segment(
         [
             Pos2::new(rect.left() + w * 0.30, rect.bottom() - h * 0.18),
@@ -2028,7 +2973,6 @@ fn paint_dashed_rounded_rect(
     let st = Stroke::new(1.2_f32, color);
     let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
 
-    // Top, Bottom, Left, Right straight dashed segments
     draw_dashed_line(
         painter,
         Pos2::new(rect.left() + r, rect.top()),
@@ -2062,12 +3006,27 @@ fn paint_dashed_rounded_rect(
         st,
     );
 
-    // Subtle corner arcs
     let corners = [
-        (Pos2::new(rect.left() + r, rect.top() + r), std::f32::consts::PI, 1.5 * std::f32::consts::PI),
-        (Pos2::new(rect.right() - r, rect.top() + r), 1.5 * std::f32::consts::PI, 2.0 * std::f32::consts::PI),
-        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0, 0.5 * std::f32::consts::PI),
-        (Pos2::new(rect.left() + r, rect.bottom() - r), 0.5 * std::f32::consts::PI, std::f32::consts::PI),
+        (
+            Pos2::new(rect.left() + r, rect.top() + r),
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+        ),
+        (
+            Pos2::new(rect.right() - r, rect.top() + r),
+            1.5 * std::f32::consts::PI,
+            2.0 * std::f32::consts::PI,
+        ),
+        (
+            Pos2::new(rect.right() - r, rect.bottom() - r),
+            0.0,
+            0.5 * std::f32::consts::PI,
+        ),
+        (
+            Pos2::new(rect.left() + r, rect.bottom() - r),
+            0.5 * std::f32::consts::PI,
+            std::f32::consts::PI,
+        ),
     ];
     for (center, a0, a1) in corners {
         let steps = 6;

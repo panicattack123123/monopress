@@ -4,14 +4,18 @@ Minimalist monochrome native Windows 11 video compressor in Rust — built for h
 
 ## Features
 
-- **Three Compression Modes**:
-  - **Target Size (`MB`)**: Presets (`10 / 25 / 50 / 100 MB`) plus custom manual input — automatically computes safe video/audio bitrates with NVENC `multipass fullres` + tight VBV buffer or true 2-pass CPU encoding.
-  - **Quality (`CRF 18–34`)**: Constant quality with `Fast / Balanced / Small` presets.
-  - **Ratio (`25% / 50% / 75%`)**: Compress relative to original file size.
+- **1-Click Platform Presets & Custom Modes**:
+  - **Discord (`10 MB · H.264`)**: Guaranteed inline player playback + automatic Target Size overshoot retry so clips strictly fit under 10 MB.
+  - **Telegram (`50 MB · H.265`)**: Crisp `hvc1` clips (combine with per-file `Mute` for auto-looping Telegram GIFs).
+  - **Custom (`MB ⇄ CRF` + `Ratio %`)**: Inline custom size/CRF card plus power-user Speed/Ratio options in Settings.
+- **Per-File Trim & Mute Before Encoding**:
+  - **Inline Filmstrip Trimmer**: 6-frame keyframe filmstrip (~0.18s extraction on demand, 0% CPU idle), draggable dual range handles, mouse-wheel timecode inputs (`±1s` / `Shift ±0.1s` / `Ctrl ±5s`), optional instant **Stream Copy (`-c copy`)**, and exact `-ss` (before `-i`) + `-t` passed identically to both 2-pass steps.
+  - **Per-File Mute (`-an`)**: Allocates 100% of the Target Size bitrate budget to video.
+- **Smart Quality & Clipboard UX**:
+  - **Direct File Clipboard (`CF_HDROP`)**: Copy button (and optional auto-copy on finish) puts the actual `.mp4` file in the Windows clipboard for instant `Ctrl+V` into Discord or Telegram.
+  - **Auto Downscale & Privacy**: Optional automatic `720p30` / `480p30` downscale when Target Size forces very low bitrates, plus optional `-map_metadata -1` metadata stripping.
 - **Smart Hardware Detection**: Background 1-frame hardware sanity probe verifies real GPU support (`NVENC / QSV / AMF`) per codec so unsupported codecs (e.g. AV1 NVENC on RTX 30-series) automatically fall back to CPU.
-- **Discord / Telegram Ready**: Always outputs universal MP4 (`-movflags +faststart`, `-pix_fmt yuv420p`, `-tag:v hvc1` for H.265, even dimensions, cover-art skip via `-map 0:V:0`). Originals are never overwritten or deleted.
-- **Batch Queue & Explorer Integration**: Drag & drop files or folders, optional Explorer right-click menu (`HKCU`, no UAC) with single-instance IPC queuing, live `-progress pipe:1` ETA/speed readout, and inline FFmpeg log viewer.
-- **Native Windows UX**: Frameless Windows 11 DWM rounded dark chrome (`mono-core`), zero-CPU idle, bilingual RU/EN UI, system tray (auto-hides when managed by `monohub`), Windows autostart (`--minimized`), and silent GitHub Releases update checker.
+- **Native Windows UX**: Frameless Windows 11 DWM rounded dark chrome (`mono-core`), zero-CPU idle, bilingual RU/EN UI, Explorer right-click menu (`HKCU`, no UAC) with single-instance IPC queuing, system tray (auto-hides when managed by `monohub`), Windows autostart (`--minimized`), and silent GitHub Releases update checker.
 
 ## Download
 

@@ -1,6 +1,6 @@
 [package]
 name = "monopress"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Minimalist native Windows video compressor in the mono ecosystem"
 license = "MIT"
@@ -20,6 +20,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_Threading",
 ] }

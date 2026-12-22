@@ -2,9 +2,17 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
+use windows_sys::Win32::Foundation::{GlobalFree, POINT};
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+};
+use windows_sys::Win32::System::Ole::CF_HDROP;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -14,7 +22,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
-    BROWSEINFOW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, SHBrowseForFolderW,
+    BROWSEINFOW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, DROPFILES, SHBrowseForFolderW,
     SHGetPathFromIDListW,
 };
 
@@ -140,6 +148,81 @@ pub fn open_in_explorer(path: &Path) {
 pub fn open_folder(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
     let _ = std::process::Command::new("explorer").arg(dir).spawn();
+}
+
+/// Copies a real file reference (`CF_HDROP`) to the Windows clipboard so `Ctrl+V`
+/// directly uploads/pastes the file into Discord, Telegram, or Explorer.
+pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("File not found".to_string());
+    }
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = abs.to_string_lossy();
+    let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+
+    // Double-NUL terminated UTF-16LE file list for DROPFILES (fWide = 1)
+    let mut wide: Vec<u16> = clean.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let header_size = std::mem::size_of::<DROPFILES>();
+    let data_bytes = wide.len() * std::mem::size_of::<u16>();
+    let total_bytes = header_size + data_bytes;
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..3 {
+            if OpenClipboard(null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !opened {
+            return Err("OpenClipboard failed".to_string());
+        }
+
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return Err("EmptyClipboard failed".to_string());
+        }
+
+        let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes);
+        if hmem.is_null() {
+            CloseClipboard();
+            return Err("GlobalAlloc failed".to_string());
+        }
+
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err("GlobalLock failed".to_string());
+        }
+
+        let df = DROPFILES {
+            pFiles: header_size as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: 0,
+            fWide: 1,
+        };
+        std::ptr::write(ptr as *mut DROPFILES, df);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr() as *const u8,
+            ptr.add(header_size),
+            data_bytes,
+        );
+        GlobalUnlock(hmem);
+
+        if SetClipboardData(CF_HDROP as u32, hmem).is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err("SetClipboardData failed".to_string());
+        }
+
+        CloseClipboard();
+        Ok(())
+    }
 }
 
 pub fn is_context_menu_enabled() -> bool {

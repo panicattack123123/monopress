@@ -95,7 +95,7 @@ impl MediaInfo {
         };
 
         if self.fps >= 1.0 {
-            format!("{} · {}fps", res, self.fps.round() as u32)
+            format!("{}·{}", res, self.fps.round() as u32)
         } else {
             res
         }
@@ -403,6 +403,163 @@ pub fn format_duration(secs: f64) -> String {
     }
 }
 
+/// Formats a trim timecode (`MM:SS`, `MM:SS.d`, or `HH:MM:SS` when `show_hours` or `>= 1h`).
+pub fn format_timecode(secs: f64, show_hours: bool) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return if show_hours {
+            "00:00:00".to_string()
+        } else {
+            "00:00".to_string()
+        };
+    }
+    let tenths_total = (secs * 10.0).round() as u64;
+    let frac = tenths_total % 10;
+    let whole = tenths_total / 10;
+    let h = whole / 3600;
+    let m = (whole % 3600) / 60;
+    let s = whole % 60;
+    if show_hours || h > 0 {
+        if frac > 0 {
+            format!("{:02}:{:02}:{:02}.{}", h, m, s, frac)
+        } else {
+            format!("{:02}:{:02}:{:02}", h, m, s)
+        }
+    } else if frac > 0 {
+        format!("{:02}:{:02}.{}", m, s, frac)
+    } else {
+        format!("{:02}:{:02}", m, s)
+    }
+}
+
+/// Parses manual trim input: `SS`, `SS.d`, `MM:SS`, `MM:SS.d`, `HH:MM:SS`, or `HH:MM:SS.d`.
+/// Rejects negative values, non-finite numbers, garbage, and out-of-range minutes/seconds.
+pub fn parse_timecode(raw: &str) -> Option<f64> {
+    let clean = raw.trim().replace(',', ".");
+    if clean.is_empty() || clean.starts_with('-') || clean.starts_with('+') {
+        return None;
+    }
+    let parts: Vec<&str> = clean.split(':').collect();
+    let secs = match parts.as_slice() {
+        [s] => {
+            let v: f64 = s.parse().ok()?;
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            v
+        }
+        [m, s] => {
+            let mv: u64 = m.parse().ok()?;
+            let sv: f64 = s.parse().ok()?;
+            if !sv.is_finite() || sv < 0.0 || sv >= 60.0 {
+                return None;
+            }
+            mv as f64 * 60.0 + sv
+        }
+        [h, m, s] => {
+            let hv: u64 = h.parse().ok()?;
+            let mv: u64 = m.parse().ok()?;
+            let sv: f64 = s.parse().ok()?;
+            if mv >= 60 || !sv.is_finite() || sv < 0.0 || sv >= 60.0 {
+                return None;
+            }
+            hv as f64 * 3600.0 + mv as f64 * 60.0 + sv
+        }
+        _ => return None,
+    };
+    if secs.is_finite() && secs >= 0.0 {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
+pub const FILMSTRIP_FRAMES: usize = 6;
+pub const FILMSTRIP_TILE_W: usize = 64;
+pub const FILMSTRIP_TILE_H: usize = 36;
+
+#[derive(Debug, Clone)]
+pub struct FilmstripData {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// Extracts 6 evenly-spaced thumbnail tiles in one fast multi-seek FFmpeg call (~0.18s)
+/// as raw RGBA bytes ready for `egui::ColorImage::from_rgba_unmultiplied` (zero image crate bloat).
+pub fn generate_filmstrip(
+    ffmpeg: &Path,
+    path: &Path,
+    duration_sec: f64,
+) -> Result<FilmstripData, String> {
+    if duration_sec <= 0.1 {
+        return Err("Duration too short for filmstrip".to_string());
+    }
+    let width = FILMSTRIP_FRAMES * FILMSTRIP_TILE_W;
+    let height = FILMSTRIP_TILE_H;
+    let expected_bytes = width * height * 4;
+    let path_str = path.to_string_lossy().into_owned();
+
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-v".into(), "error".into()];
+    let mut filter_parts: Vec<String> = Vec::with_capacity(FILMSTRIP_FRAMES + 1);
+    let mut stack_inputs = String::new();
+
+    for i in 0..FILMSTRIP_FRAMES {
+        let t = ((i as f64 + 0.5) / FILMSTRIP_FRAMES as f64 * duration_sec)
+            .min((duration_sec - 0.1).max(0.0));
+        args.extend([
+            "-ss".into(),
+            format!("{:.3}", t),
+            "-i".into(),
+            path_str.clone(),
+        ]);
+        filter_parts.push(format!(
+            "[{}:V:0]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{}[v{}]",
+            i, FILMSTRIP_TILE_W, FILMSTRIP_TILE_H, FILMSTRIP_TILE_W, FILMSTRIP_TILE_H, i
+        ));
+        stack_inputs.push_str(&format!("[v{}]", i));
+    }
+    filter_parts.push(format!("{}hstack=inputs={}", stack_inputs, FILMSTRIP_FRAMES));
+
+    args.extend([
+        "-filter_complex".into(),
+        filter_parts.join(";"),
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgba".into(),
+        "pipe:1".into(),
+    ]);
+
+    let out = Command::new(ffmpeg)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to spawn filmstrip ffmpeg: {}", e))?;
+
+    if !out.status.success() {
+        return Err(format!(
+            "Filmstrip ffmpeg failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    if out.stdout.len() < expected_bytes {
+        return Err(format!(
+            "Filmstrip short output ({} < {})",
+            out.stdout.len(),
+            expected_bytes
+        ));
+    }
+    let mut rgba = out.stdout;
+    rgba.truncate(expected_bytes);
+    Ok(FilmstripData {
+        width,
+        height,
+        rgba,
+    })
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -455,7 +612,7 @@ mod tests {
         assert_eq!(info.size_bytes, 91_234_567);
         assert!(info.has_audio);
         assert_eq!(info.audio_bitrate, 128_000);
-        assert_eq!(info.resolution_badge(), "1080p · 60fps");
+        assert_eq!(info.resolution_badge(), "1080p·60");
     }
 
     #[test]
@@ -474,7 +631,7 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
         assert!((info.duration_sec - 84.5).abs() < 0.01);
         assert!(info.has_audio);
         assert_eq!(info.audio_bitrate, 160_000);
-        assert_eq!(info.resolution_badge(), "1440p · 60fps");
+        assert_eq!(info.resolution_badge(), "1440p·60");
     }
 
     #[test]
@@ -493,5 +650,22 @@ Input #0, matroska,webm, from 'song.webm':
   Stream #0:0: Audio: opus, 48000 Hz, stereo, fltp
 "#;
         assert!(parse_ffmpeg_probe_stderr(stderr_with_meta).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_timecodes() {
+        assert!((parse_timecode("01:23").unwrap() - 83.0).abs() < 1e-6);
+        assert!((parse_timecode("1:23.5").unwrap() - 83.5).abs() < 1e-6);
+        assert!((parse_timecode("1:23,5").unwrap() - 83.5).abs() < 1e-6);
+        assert!((parse_timecode("01:02:03").unwrap() - 3723.0).abs() < 1e-6);
+        assert!((parse_timecode("45.2").unwrap() - 45.2).abs() < 1e-6);
+        assert!(parse_timecode("-00:10").is_none());
+        assert!(parse_timecode("00:75").is_none());
+        assert!(parse_timecode("01:60:00").is_none());
+        assert!(parse_timecode("abc").is_none());
+        assert!(parse_timecode("").is_none());
+        assert_eq!(format_timecode(83.0, false), "01:23");
+        assert_eq!(format_timecode(83.5, false), "01:23.5");
+        assert_eq!(format_timecode(3723.0, true), "01:02:03");
     }
 }

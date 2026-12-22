@@ -3,7 +3,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::{AppConfig, AudioOption, CompressMode, SpeedPreset, VideoCodec};
+use crate::config::{AppConfig, AudioOption, CompressMode, FpsOption, ScaleOption, SpeedPreset, VideoCodec};
 use crate::probe::MediaInfo;
 use crate::win::CREATE_NO_WINDOW;
 
@@ -63,7 +63,6 @@ impl AvailableEncoders {
                 return ResolvedEncoder {
                     ffmpeg_name: name.to_string(),
                     gpu_vendor: Some(vendor),
-                    backend_tag: vendor.tag(),
                 };
             }
         }
@@ -82,7 +81,6 @@ impl AvailableEncoders {
         ResolvedEncoder {
             ffmpeg_name: name,
             gpu_vendor: None,
-            backend_tag: "CPU",
         }
     }
 }
@@ -91,7 +89,6 @@ impl AvailableEncoders {
 pub struct ResolvedEncoder {
     pub ffmpeg_name: String,
     pub gpu_vendor: Option<GpuVendor>,
-    pub backend_tag: &'static str,
 }
 
 fn gpu_encoder_name(codec: VideoCodec, vendor: GpuVendor) -> &'static str {
@@ -195,53 +192,133 @@ fn probe_gpu_encoder_1frame(ffmpeg: &Path, encoder_name: &str) -> bool {
     matches!(status, Ok(o) if o.status.success())
 }
 
+pub const MIN_TRIM_DURATION_SEC: f64 = 0.5;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ItemEdits {
+    pub mute: bool,
+    pub trim_start: Option<f64>,
+    pub trim_end: Option<f64>,
+    pub stream_copy: bool,
+}
+
+impl ItemEdits {
+    /// Returns `(ss_before_input, t_duration, effective_duration_sec)`.
+    /// When the range covers the full file (within 10 ms tolerance), both `ss` and `t` are `None`.
+    pub fn effective_range(&self, total_duration: f64) -> (Option<f64>, Option<f64>, f64) {
+        if !total_duration.is_finite() || total_duration <= 0.0 {
+            return (None, None, 0.5);
+        }
+        let max_start = (total_duration - MIN_TRIM_DURATION_SEC).max(0.0);
+        let start = self.trim_start.unwrap_or(0.0).clamp(0.0, max_start);
+        let min_end = (start + MIN_TRIM_DURATION_SEC).min(total_duration);
+        let end = self
+            .trim_end
+            .unwrap_or(total_duration)
+            .clamp(min_end, total_duration);
+
+        let start_trimmed = start > 0.01;
+        let end_trimmed = (total_duration - end) > 0.01;
+        if !start_trimmed && !end_trimmed {
+            return (None, None, total_duration);
+        }
+
+        let eff = (end - start).max(MIN_TRIM_DURATION_SEC.min(total_duration));
+        let ss = if start_trimmed { Some(start) } else { None };
+        let t = if end_trimmed { Some(eff) } else { None };
+        (ss, t, eff)
+    }
+
+    pub fn is_trimmed(&self, total_duration: f64) -> bool {
+        let (ss, t, _) = self.effective_range(total_duration);
+        ss.is_some() || t.is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EstimateSummary {
     pub estimated_bytes: Option<u64>,
     pub target_video_bps: Option<u64>,
     pub effective_audio_bps: u64,
+    pub effective_duration: f64,
     pub audio_auto_lowered: bool,
     pub already_smaller_than_target: bool,
     pub too_long_for_target: bool,
+    pub auto_max_height: Option<u32>,
+    pub auto_max_fps: Option<f64>,
+    pub auto_downscale_tag: Option<&'static str>,
 }
 
 /// Computes target bitrate / size estimate for display in queue cards and command building.
-pub fn estimate_encode(media: &MediaInfo, cfg: &AppConfig, encoders: &AvailableEncoders) -> EstimateSummary {
+pub fn estimate_encode(
+    media: &MediaInfo,
+    cfg: &AppConfig,
+    encoders: &AvailableEncoders,
+    edits: &ItemEdits,
+) -> EstimateSummary {
+    let (_, _, eff_dur) = edits.effective_range(media.duration_sec);
+    let dur = eff_dur.max(0.5);
+    let frac = if media.duration_sec > 0.05 {
+        (eff_dur / media.duration_sec).clamp(0.005, 1.0)
+    } else {
+        1.0
+    };
+    let effective_orig_bytes = (media.size_bytes as f64) * frac;
+
+    let effective_mute = edits.mute || cfg.audio == AudioOption::Mute || !media.has_audio;
+    let initial_audio_bps = if effective_mute {
+        0
+    } else {
+        cfg.audio.estimated_bps(media.audio_bitrate)
+    };
+
+    if edits.stream_copy {
+        return EstimateSummary {
+            estimated_bytes: (media.size_bytes > 0).then(|| effective_orig_bytes.round() as u64),
+            target_video_bps: None,
+            effective_audio_bps: if effective_mute { 0 } else { media.audio_bitrate },
+            effective_duration: eff_dur,
+            audio_auto_lowered: false,
+            already_smaller_than_target: false,
+            too_long_for_target: false,
+            auto_max_height: None,
+            auto_max_fps: None,
+            auto_downscale_tag: None,
+        };
+    }
+
     let resolved = encoders.resolve(cfg.codec, cfg.use_gpu);
     let is_cpu_2pass = resolved.gpu_vendor.is_none()
         && cfg.two_pass
         && matches!(cfg.mode, CompressMode::TargetSize | CompressMode::Ratio)
         && matches!(cfg.codec, VideoCodec::H264 | VideoCodec::H265);
 
-    let initial_audio_bps = if !media.has_audio || cfg.audio == AudioOption::Mute {
-        0
-    } else {
-        cfg.audio.estimated_bps(media.audio_bitrate)
-    };
-
     match cfg.mode {
         CompressMode::Quality => EstimateSummary {
             estimated_bytes: None,
             target_video_bps: None,
             effective_audio_bps: initial_audio_bps,
+            effective_duration: eff_dur,
             audio_auto_lowered: false,
             already_smaller_than_target: false,
             too_long_for_target: false,
+            auto_max_height: None,
+            auto_max_fps: None,
+            auto_downscale_tag: None,
         },
         CompressMode::TargetSize | CompressMode::Ratio => {
             let target_bytes = match cfg.mode {
                 CompressMode::TargetSize => cfg.target_mb * 1024.0 * 1024.0,
-                CompressMode::Ratio => {
-                    (media.size_bytes as f64) * (cfg.ratio_pct as f64 / 100.0)
-                }
+                CompressMode::Ratio => effective_orig_bytes * (cfg.ratio_pct as f64 / 100.0),
                 CompressMode::Quality => unreachable!(),
             };
 
-            let dur = media.duration_sec.max(0.5);
-            // 0.96 for precise CPU 2-pass; 0.95 for GPU VBR/multipass (0.89 on ultra-short <6s clips
+            // 0.96 for precise CPU 2-pass; 0.95 for GPU VBR/multipass (0.88-0.93 on ultra-short <6s clips
             // where the initial I-frame + MP4 moov atom take a larger percentage of the target budget)
             let safety = if is_cpu_2pass {
                 if dur < 6.0 { 0.93 } else { 0.96 }
+            } else if dur < 2.5 {
+                0.84
             } else if dur < 6.0 {
                 0.88
             } else {
@@ -263,11 +340,26 @@ pub fn estimate_encode(media: &MediaInfo, cfg: &AppConfig, encoders: &AvailableE
             let too_long_for_target = raw_video_bps < 120_000.0;
             let mut video_bps = raw_video_bps.max(100_000.0) as u64;
 
-            let already_smaller =
-                media.size_bytes > 0 && (media.size_bytes as f64) <= target_bytes;
+            let already_smaller = media.size_bytes > 0 && effective_orig_bytes <= target_bytes;
             if already_smaller && media.video_bitrate > 0 {
                 video_bps = video_bps.min(media.video_bitrate);
             }
+
+            // Smart auto-downscale prevents blocky 1080p60 soup when Target Size forces very low bitrate
+            let (auto_max_height, auto_max_fps, auto_downscale_tag) = if cfg.auto_downscale
+                && cfg.scale == ScaleOption::Keep
+                && cfg.fps == FpsOption::Keep
+            {
+                if video_bps < 550_000 && media.height > 480 {
+                    (Some(480), Some(30.0), Some("AUTO 480p30"))
+                } else if video_bps < 1_200_000 && media.height > 720 {
+                    (Some(720), Some(30.0), Some("AUTO 720p30"))
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            };
 
             let est_bytes = (((video_bps + audio_bps) as f64) * dur / 8.0 / safety) as u64;
 
@@ -275,9 +367,13 @@ pub fn estimate_encode(media: &MediaInfo, cfg: &AppConfig, encoders: &AvailableE
                 estimated_bytes: Some(est_bytes),
                 target_video_bps: Some(video_bps),
                 effective_audio_bps: audio_bps,
+                effective_duration: eff_dur,
                 audio_auto_lowered,
                 already_smaller_than_target: already_smaller,
                 too_long_for_target,
+                auto_max_height,
+                auto_max_fps,
+                auto_downscale_tag,
             }
         }
     }
@@ -286,6 +382,9 @@ pub fn estimate_encode(media: &MediaInfo, cfg: &AppConfig, encoders: &AvailableE
 #[derive(Debug, Clone)]
 pub struct EncodePlan {
     pub output_path: PathBuf,
+    pub effective_duration_sec: f64,
+    pub target_bytes_limit: Option<u64>,
+    pub planned_video_bps: Option<u64>,
     pub is_two_pass: bool,
     pub pass1_args: Option<Vec<String>>,
     pub final_args: Vec<String>,
@@ -334,17 +433,80 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_encode_plan(
     job_id: u64,
     input: &Path,
     media: &MediaInfo,
     cfg: &AppConfig,
     encoders: &AvailableEncoders,
+    edits: &ItemEdits,
+    override_video_bps: Option<u64>,
+    fixed_output_path: Option<PathBuf>,
     reserved_outputs: &mut HashSet<String>,
 ) -> EncodePlan {
     let resolved = encoders.resolve(cfg.codec, cfg.use_gpu);
-    let est = estimate_encode(media, cfg, encoders);
-    let output_path = resolve_output_path(input, cfg, reserved_outputs);
+    let est = estimate_encode(media, cfg, encoders, edits);
+    let (ss_opt, t_opt, eff_dur) = edits.effective_range(media.duration_sec);
+    let output_path = fixed_output_path
+        .unwrap_or_else(|| resolve_output_path(input, cfg, reserved_outputs));
+
+    let effective_mute = edits.mute || cfg.audio == AudioOption::Mute || !media.has_audio;
+    let effective_vbps = override_video_bps.or(est.target_video_bps);
+    let target_bytes_limit = if cfg.mode == CompressMode::TargetSize && !edits.stream_copy {
+        Some((cfg.target_mb * 1024.0 * 1024.0).round() as u64)
+    } else {
+        None
+    };
+
+    let input_str = input.to_string_lossy().into_owned();
+    let output_str = output_path.to_string_lossy().into_owned();
+
+    // Fast lossless trim / remux without re-encoding (`-c copy`)
+    if edits.stream_copy {
+        let mut final_args = vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-nostats".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+        ];
+        if let Some(ss) = ss_opt {
+            final_args.extend(["-ss".into(), format!("{:.3}", ss)]);
+        }
+        final_args.extend(["-i".into(), input_str]);
+        if let Some(t) = t_opt {
+            final_args.extend(["-t".into(), format!("{:.3}", t)]);
+        }
+        final_args.extend(["-map".into(), "0:V:0".into()]);
+        if !effective_mute {
+            final_args.extend(["-map".into(), "0:a:0?".into()]);
+        }
+        final_args.extend(["-c:v".into(), "copy".into()]);
+        if effective_mute {
+            final_args.push("-an".into());
+        } else {
+            final_args.extend(["-c:a".into(), "copy".into()]);
+        }
+        if ss_opt.is_some() {
+            final_args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+        }
+        if cfg.strip_metadata {
+            final_args.extend(["-map_metadata".into(), "-1".into()]);
+        }
+        final_args.extend(["-movflags".into(), "+faststart".into(), output_str]);
+
+        return EncodePlan {
+            output_path,
+            effective_duration_sec: eff_dur,
+            target_bytes_limit: None,
+            planned_video_bps: None,
+            is_two_pass: false,
+            pass1_args: None,
+            final_args,
+            pass_log_prefix: None,
+        };
+    }
 
     let is_size_mode = matches!(cfg.mode, CompressMode::TargetSize | CompressMode::Ratio);
     let is_cpu_2pass = is_size_mode
@@ -352,7 +514,7 @@ pub fn build_encode_plan(
         && resolved.gpu_vendor.is_none()
         && matches!(cfg.codec, VideoCodec::H264 | VideoCodec::H265);
 
-    let vf = build_video_filter(media, cfg);
+    let vf = build_video_filter(media, cfg, &est);
     let pass_log_prefix = if is_cpu_2pass {
         let pid = std::process::id();
         Some(
@@ -383,16 +545,16 @@ pub fn build_encode_plan(
                     SpeedPreset::Small => "p7",
                 };
                 args.extend(["-preset".into(), preset.into()]);
-                if let Some(vbps) = est.target_video_bps {
+                if let Some(vbps) = effective_vbps {
                     let kbps = (vbps / 1000).max(100);
                     // Tight VBV buffer & maxrate prevent NVENC from overshooting Target Size
                     // (especially on short Discord/Telegram clips where a large buffer can burst +20%)
-                    let max_kbps = if media.duration_sec < 8.0 {
+                    let max_kbps = if eff_dur < 8.0 {
                         kbps
                     } else {
                         (kbps * 105 / 100).max(kbps + 25)
                     };
-                    let buf_factor = (media.duration_sec * 0.15).clamp(0.25, 0.85);
+                    let buf_factor = (eff_dur * 0.15).clamp(0.25, 0.85);
                     let buf_kbps = ((kbps as f64 * buf_factor) as u64).max(150);
                     args.extend(["-rc".into(), "vbr".into()]);
                     if cfg.two_pass {
@@ -419,7 +581,7 @@ pub fn build_encode_plan(
                     SpeedPreset::Small => "slow",
                 };
                 args.extend(["-preset".into(), preset.into()]);
-                if let Some(vbps) = est.target_video_bps {
+                if let Some(vbps) = effective_vbps {
                     let kbps = (vbps / 1000).max(100);
                     args.extend([
                         "-b:v".into(),
@@ -438,7 +600,7 @@ pub fn build_encode_plan(
                     SpeedPreset::Small => "quality",
                 };
                 args.extend(["-quality".into(), quality.into()]);
-                if let Some(vbps) = est.target_video_bps {
+                if let Some(vbps) = effective_vbps {
                     let kbps = (vbps / 1000).max(100);
                     args.extend([
                         "-rc".into(),
@@ -469,7 +631,7 @@ pub fn build_encode_plan(
                             SpeedPreset::Small => "slow",
                         };
                         args.extend(["-preset".into(), preset.into()]);
-                        if let Some(vbps) = est.target_video_bps {
+                        if let Some(vbps) = effective_vbps {
                             let kbps = (vbps / 1000).max(100);
                             args.extend(["-b:v".into(), format!("{}k", kbps)]);
                             if let Some(p) = pass_num {
@@ -512,7 +674,7 @@ pub fn build_encode_plan(
                             };
                             args.extend(["-preset".into(), preset.into()]);
                         }
-                        if let Some(vbps) = est.target_video_bps {
+                        if let Some(vbps) = effective_vbps {
                             let kbps = (vbps / 1000).max(100);
                             args.extend(["-b:v".into(), format!("{}k", kbps)]);
                         } else {
@@ -529,7 +691,7 @@ pub fn build_encode_plan(
     };
 
     let build_audio_args = || -> Vec<String> {
-        if !media.has_audio || cfg.audio == AudioOption::Mute {
+        if effective_mute {
             return vec!["-an".into()];
         }
         match cfg.audio {
@@ -547,9 +709,6 @@ pub fn build_encode_plan(
         }
     };
 
-    let input_str = input.to_string_lossy().into_owned();
-    let output_str = output_path.to_string_lossy().into_owned();
-
     let pass1_args = if is_cpu_2pass {
         let mut a = vec![
             "-hide_banner".into(),
@@ -557,12 +716,19 @@ pub fn build_encode_plan(
             "-nostats".into(),
             "-progress".into(),
             "pipe:1".into(),
-            "-i".into(),
-            input_str.clone(),
-            "-map".into(),
-            "0:V:0".into(),
         ];
+        if let Some(ss) = ss_opt {
+            a.extend(["-ss".into(), format!("{:.3}", ss)]);
+        }
+        a.extend(["-i".into(), input_str.clone()]);
+        if let Some(t) = t_opt {
+            a.extend(["-t".into(), format!("{:.3}", t)]);
+        }
+        a.extend(["-map".into(), "0:V:0".into()]);
         a.extend(build_video_args(Some(1)));
+        if ss_opt.is_some() {
+            a.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+        }
         a.extend(["-an".into(), "-f".into(), "null".into(), "NUL".into()]);
         Some(a)
     } else {
@@ -575,20 +741,33 @@ pub fn build_encode_plan(
         "-nostats".into(),
         "-progress".into(),
         "pipe:1".into(),
-        "-i".into(),
-        input_str,
-        "-map".into(),
-        "0:V:0".into(),
     ];
-    if media.has_audio && cfg.audio != AudioOption::Mute {
+    if let Some(ss) = ss_opt {
+        final_args.extend(["-ss".into(), format!("{:.3}", ss)]);
+    }
+    final_args.extend(["-i".into(), input_str]);
+    if let Some(t) = t_opt {
+        final_args.extend(["-t".into(), format!("{:.3}", t)]);
+    }
+    final_args.extend(["-map".into(), "0:V:0".into()]);
+    if !effective_mute {
         final_args.extend(["-map".into(), "0:a:0?".into()]);
     }
     final_args.extend(build_video_args(if is_cpu_2pass { Some(2) } else { None }));
     final_args.extend(build_audio_args());
+    if ss_opt.is_some() {
+        final_args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+    }
+    if cfg.strip_metadata {
+        final_args.extend(["-map_metadata".into(), "-1".into()]);
+    }
     final_args.extend(["-movflags".into(), "+faststart".into(), output_str]);
 
     EncodePlan {
         output_path,
+        effective_duration_sec: eff_dur,
+        target_bytes_limit,
+        planned_video_bps: effective_vbps,
         is_two_pass: is_cpu_2pass,
         pass1_args,
         final_args,
@@ -596,23 +775,21 @@ pub fn build_encode_plan(
     }
 }
 
-fn build_video_filter(media: &MediaInfo, cfg: &AppConfig) -> Option<String> {
+fn build_video_filter(media: &MediaInfo, cfg: &AppConfig, est: &EstimateSummary) -> Option<String> {
     let mut chain: Vec<String> = Vec::new();
 
-    if let Some(max_h) = cfg
-        .scale
-        .max_height()
-        .filter(|&mh| media.height == 0 || media.height > mh)
-    {
+    let max_height = cfg.scale.max_height().or(est.auto_max_height);
+    if let Some(max_h) = max_height.filter(|&mh| media.height == 0 || media.height > mh) {
         // Keep aspect ratio, never upscale, ensure even width/height for yuv420p
         chain.push(format!("scale=-2:'min(trunc(ih/2)*2,{})'", max_h));
     } else if (media.width % 2 != 0) || (media.height % 2 != 0) {
         chain.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
     }
 
-    if let Some(max_fps) = cfg.fps.max_fps() {
-        if media.fps <= 0.0 || media.fps > max_fps + 0.5 {
-            chain.push(format!("fps={}", max_fps as u32));
+    let max_fps = cfg.fps.max_fps().or(est.auto_max_fps);
+    if let Some(mfps) = max_fps {
+        if media.fps <= 0.0 || media.fps > mfps + 0.5 {
+            chain.push(format!("fps={}", mfps as u32));
         }
     }
 
@@ -668,7 +845,7 @@ mod tests {
         let mut enc = AvailableEncoders::default();
         enc.h265_gpu = Some(GpuVendor::Nvenc);
 
-        let est = estimate_encode(&media, &cfg, &enc);
+        let est = estimate_encode(&media, &cfg, &enc, &ItemEdits::default());
         let vbps = est.target_video_bps.unwrap();
         // (10 MiB * 8 * 0.95) / 60 - 128k = ~1,200,000 bps
         assert!(vbps > 1_100_000 && vbps < 1_300_000, "vbps={}", vbps);
@@ -686,9 +863,10 @@ mod tests {
         cfg.audio = AudioOption::Aac128k;
 
         let enc = AvailableEncoders::default();
-        let est = estimate_encode(&media, &cfg, &enc);
+        let est = estimate_encode(&media, &cfg, &enc, &ItemEdits::default());
         assert!(est.audio_auto_lowered);
         assert!(est.effective_audio_bps <= 64_000);
+        assert_eq!(est.auto_downscale_tag, Some("AUTO 480p30"));
     }
 
     #[test]
@@ -713,6 +891,9 @@ mod tests {
             &media,
             &cfg,
             &enc_cpu,
+            &ItemEdits::default(),
+            None,
+            None,
             &mut reserved,
         );
         assert!(plan_cpu.is_two_pass);
@@ -734,6 +915,9 @@ mod tests {
             &media,
             &cfg,
             &enc_gpu,
+            &ItemEdits::default(),
+            None,
+            None,
             &mut reserved_gpu,
         );
         assert!(!plan_gpu.is_two_pass);
@@ -756,7 +940,17 @@ mod tests {
             ..Default::default()
         };
         let mut reserved = HashSet::new();
-        let plan = build_encode_plan(7, Path::new("C:\\clip.mp4"), &media, &cfg, &enc, &mut reserved);
+        let plan = build_encode_plan(
+            7,
+            Path::new("C:\\clip.mp4"),
+            &media,
+            &cfg,
+            &enc,
+            &ItemEdits::default(),
+            None,
+            None,
+            &mut reserved,
+        );
         assert!(plan.is_two_pass);
         let p1 = plan.pass1_args.unwrap();
         assert!(p1.contains(&"-x265-stats".to_string()));
@@ -766,13 +960,155 @@ mod tests {
     }
 
     #[test]
+    fn per_file_mute_removes_audio_and_gives_full_bitrate_to_video() {
+        let media = sample_media();
+        let mut cfg = AppConfig::default();
+        cfg.mode = CompressMode::TargetSize;
+        cfg.target_mb = 10.0;
+        cfg.audio = AudioOption::Aac128k;
+        cfg.use_gpu = true;
+        let mut enc = AvailableEncoders::default();
+        enc.h265_gpu = Some(GpuVendor::Nvenc);
+
+        let unmuted = estimate_encode(&media, &cfg, &enc, &ItemEdits::default());
+        let muted_edits = ItemEdits {
+            mute: true,
+            ..Default::default()
+        };
+        let muted = estimate_encode(&media, &cfg, &enc, &muted_edits);
+        assert_eq!(muted.effective_audio_bps, 0);
+        assert!(
+            muted.target_video_bps.unwrap() > unmuted.target_video_bps.unwrap() + 120_000,
+            "muted vbps should absorb audio budget"
+        );
+
+        let mut reserved = HashSet::new();
+        let plan = build_encode_plan(
+            10,
+            Path::new("C:\\clip.mp4"),
+            &media,
+            &cfg,
+            &enc,
+            &muted_edits,
+            None,
+            None,
+            &mut reserved,
+        );
+        assert!(plan.final_args.contains(&"-an".to_string()));
+        assert!(!plan.final_args.contains(&"-c:a".to_string()));
+        assert!(!plan.final_args.contains(&"-b:a".to_string()));
+    }
+
+    #[test]
+    fn trim_places_ss_before_input_and_t_on_both_passes() {
+        let media = sample_media();
+        let mut cfg = AppConfig::default();
+        cfg.mode = CompressMode::TargetSize;
+        cfg.target_mb = 10.0;
+        cfg.codec = VideoCodec::H264;
+        cfg.use_gpu = false;
+        cfg.two_pass = true;
+        let enc = AvailableEncoders {
+            h264_cpu: true,
+            ..Default::default()
+        };
+        let edits = ItemEdits {
+            trim_start: Some(10.0),
+            trim_end: Some(25.0),
+            ..Default::default()
+        };
+        let mut reserved = HashSet::new();
+        let plan = build_encode_plan(
+            11,
+            Path::new("C:\\clip.mp4"),
+            &media,
+            &cfg,
+            &enc,
+            &edits,
+            None,
+            None,
+            &mut reserved,
+        );
+        assert!((plan.effective_duration_sec - 15.0).abs() < 0.01);
+        for args in [plan.pass1_args.as_ref().unwrap(), &plan.final_args] {
+            let ss_pos = args.iter().position(|a| a == "-ss").unwrap();
+            let i_pos = args.iter().position(|a| a == "-i").unwrap();
+            let t_pos = args.iter().position(|a| a == "-t").unwrap();
+            assert!(ss_pos < i_pos, "-ss must be placed before -i");
+            assert_eq!(args[ss_pos + 1], "10.000");
+            assert!(t_pos > i_pos);
+            assert_eq!(args[t_pos + 1], "15.000");
+        }
+
+        // Full range [0.0, duration] must omit -ss and -t completely
+        let full_edits = ItemEdits {
+            trim_start: Some(0.0),
+            trim_end: Some(media.duration_sec),
+            ..Default::default()
+        };
+        let plan_full = build_encode_plan(
+            12,
+            Path::new("C:\\clip.mp4"),
+            &media,
+            &cfg,
+            &enc,
+            &full_edits,
+            None,
+            None,
+            &mut reserved,
+        );
+        assert!(!plan_full.final_args.contains(&"-ss".to_string()));
+        assert!(!plan_full.final_args.contains(&"-t".to_string()));
+    }
+
+    #[test]
+    fn ratio_and_stream_copy_use_proportional_trimmed_size() {
+        let media = sample_media(); // 60s, 100 MiB
+        let mut cfg = AppConfig::default();
+        cfg.mode = CompressMode::Ratio;
+        cfg.ratio_pct = 50;
+        let enc = AvailableEncoders::default();
+        let edits = ItemEdits {
+            trim_start: Some(10.0),
+            trim_end: Some(25.0), // 15s = 25% of file -> 25 MiB proportional -> 50% ratio = ~12.5 MiB
+            ..Default::default()
+        };
+        let est = estimate_encode(&media, &cfg, &enc, &edits);
+        let est_mb = est.estimated_bytes.unwrap() as f64 / (1024.0 * 1024.0);
+        assert!(est_mb > 11.0 && est_mb < 14.0, "est_mb={}", est_mb);
+
+        let copy_edits = ItemEdits {
+            stream_copy: true,
+            mute: true,
+            ..edits
+        };
+        let mut reserved = HashSet::new();
+        cfg.strip_metadata = true;
+        let plan = build_encode_plan(
+            13,
+            Path::new("C:\\clip.mp4"),
+            &media,
+            &cfg,
+            &enc,
+            &copy_edits,
+            None,
+            None,
+            &mut reserved,
+        );
+        assert!(plan.final_args.contains(&"copy".to_string()));
+        assert!(plan.final_args.contains(&"-an".to_string()));
+        assert!(plan.final_args.contains(&"-map_metadata".to_string()));
+    }
+
+    #[test]
     fn odd_dimensions_still_truncated_when_scale_target_exceeds_height() {
         let mut media = sample_media();
         media.width = 853;
         media.height = 480;
         let mut cfg = AppConfig::default();
         cfg.scale = crate::config::ScaleOption::P1080;
-        let vf = build_video_filter(&media, &cfg);
+        let est = estimate_encode(&media, &cfg, &AvailableEncoders::default(), &ItemEdits::default());
+        let vf = build_video_filter(&media, &cfg, &est);
         assert_eq!(vf.as_deref(), Some("scale=trunc(iw/2)*2:trunc(ih/2)*2"));
     }
 
@@ -843,7 +1179,17 @@ mod tests {
         cfg_gpu.two_pass = true;
         cfg_gpu.overwrite_existing = true;
         let mut reserved = HashSet::new();
-        let plan_gpu = build_encode_plan(101, &src, &media, &cfg_gpu, &enc, &mut reserved);
+        let plan_gpu = build_encode_plan(
+            101,
+            &src,
+            &media,
+            &cfg_gpu,
+            &enc,
+            &ItemEdits::default(),
+            None,
+            None,
+            &mut reserved,
+        );
         let st_gpu = Command::new(&ffmpeg)
             .args(&plan_gpu.final_args)
             .creation_flags(CREATE_NO_WINDOW)
@@ -867,7 +1213,17 @@ mod tests {
         cfg_cpu.two_pass = true;
         cfg_cpu.suffix = crate::config::OutputSuffix::Compressed;
         cfg_cpu.overwrite_existing = true;
-        let plan_cpu = build_encode_plan(102, &src, &media, &cfg_cpu, &enc, &mut reserved);
+        let plan_cpu = build_encode_plan(
+            102,
+            &src,
+            &media,
+            &cfg_cpu,
+            &enc,
+            &ItemEdits::default(),
+            None,
+            None,
+            &mut reserved,
+        );
         assert!(plan_cpu.is_two_pass);
         let st_p1 = Command::new(&ffmpeg)
             .args(plan_cpu.pass1_args.as_ref().unwrap())
@@ -895,6 +1251,49 @@ mod tests {
         if let Some(ref prefix) = plan_cpu.pass_log_prefix {
             cleanup_pass_logs(prefix);
         }
+
+        // 6. Test Trim + Mute + Filmstrip on real FFmpeg
+        let strip = crate::probe::generate_filmstrip(&ffmpeg, &src, media.duration_sec).unwrap();
+        assert_eq!(strip.width, 384);
+        assert_eq!(strip.height, 36);
+        assert_eq!(strip.rgba.len(), 384 * 36 * 4);
+
+        let trim_mute_edits = ItemEdits {
+            mute: true,
+            trim_start: Some(0.5),
+            trim_end: Some(1.5),
+            stream_copy: false,
+        };
+        let plan_tm = build_encode_plan(
+            103,
+            &src,
+            &media,
+            &cfg_gpu,
+            &enc,
+            &trim_mute_edits,
+            None,
+            None,
+            &mut reserved,
+        );
+        let st_tm = Command::new(&ffmpeg)
+            .args(&plan_tm.final_args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(
+            st_tm.status.success(),
+            "Trim+Mute failed: {}",
+            String::from_utf8_lossy(&st_tm.stderr)
+        );
+        let tm_info = crate::probe::probe_media(&tools, &plan_tm.output_path).unwrap();
+        assert!(!tm_info.has_audio, "Muted output must have no audio stream");
+        assert!(
+            (tm_info.duration_sec - 1.0).abs() < 0.25,
+            "Trimmed duration={}",
+            tm_info.duration_sec
+        );
+        let tm_sz = std::fs::metadata(&plan_tm.output_path).unwrap().len();
+        assert!(tm_sz <= 1_048_576, "Trimmed output exceeded 1 MiB: {}", tm_sz);
 
         // Clean up temp test folder
         let _ = std::fs::remove_dir_all(&tmp);

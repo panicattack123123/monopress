@@ -12,27 +12,40 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
-use crate::encoder::{cleanup_pass_logs, detect_encoders, AvailableEncoders, EncodePlan};
-use crate::probe::{probe_media, MediaInfo, ToolPaths};
+use crate::config::AppConfig;
+use crate::encoder::{
+    build_encode_plan, cleanup_pass_logs, detect_encoders, AvailableEncoders, EncodePlan, ItemEdits,
+};
+use crate::probe::{generate_filmstrip, probe_media, FilmstripData, MediaInfo, ToolPaths};
 use crate::win::CREATE_NO_WINDOW;
+
+#[derive(Debug, Clone)]
+pub struct OvershootRetrySpec {
+    pub input_path: PathBuf,
+    pub media: MediaInfo,
+    pub cfg: AppConfig,
+    pub encoders: AvailableEncoders,
+    pub edits: ItemEdits,
+}
 
 #[derive(Debug, Clone)]
 pub struct EncodeJob {
     pub id: u64,
-    pub duration_sec: f64,
     pub plan: EncodePlan,
+    pub retry_spec: Option<OvershootRetrySpec>,
 }
 
 pub enum ProbeCmd {
     DetectAll { custom_ffmpeg_dir: Option<String> },
     ProbeFile { id: u64, path: PathBuf },
+    GenerateFilmstrip { id: u64, path: PathBuf, duration_sec: f64 },
     Shutdown,
 }
 
 pub enum EncodeCmd {
-    StartBatch {
+    StartJob {
         ffmpeg_path: PathBuf,
-        jobs: Vec<EncodeJob>,
+        job: EncodeJob,
     },
     Shutdown,
 }
@@ -50,6 +63,10 @@ pub enum WorkerEvent {
     ProbeError {
         id: u64,
         error: String,
+    },
+    FilmstripReady {
+        id: u64,
+        data: FilmstripData,
     },
     Started {
         id: u64,
@@ -70,16 +87,12 @@ pub enum WorkerEvent {
     },
     Cancelled {
         id: u64,
+        batch: bool,
     },
     Error {
         id: u64,
         summary: String,
         log: String,
-    },
-    BatchFinished {
-        completed: usize,
-        failed: usize,
-        cancelled: bool,
     },
 }
 
@@ -87,7 +100,6 @@ pub enum WorkerEvent {
 pub struct WorkerControl {
     cancel_batch: Arc<AtomicBool>,
     cancel_item_id: Arc<AtomicU64>,
-    skipped_ids: Arc<Mutex<HashSet<u64>>>,
     active_pid: Arc<AtomicU32>,
     active_job_id: Arc<AtomicU64>,
     active_output: Arc<Mutex<Option<PathBuf>>>,
@@ -100,7 +112,6 @@ impl WorkerControl {
         Self {
             cancel_batch: Arc::new(AtomicBool::new(false)),
             cancel_item_id: Arc::new(AtomicU64::new(0)),
-            skipped_ids: Arc::new(Mutex::new(HashSet::new())),
             active_pid: Arc::new(AtomicU32::new(0)),
             active_job_id: Arc::new(AtomicU64::new(0)),
             active_output: Arc::new(Mutex::new(None)),
@@ -118,21 +129,11 @@ impl WorkerControl {
         self.kill_active_process();
     }
 
-    pub fn cancel_or_skip_item(&self, id: u64) {
-        if let Ok(mut g) = self.skipped_ids.lock() {
-            g.insert(id);
-        }
+    pub fn cancel_item(&self, id: u64) {
         if self.active_job_id.load(Ordering::SeqCst) == id {
             self.cancel_item_id.store(id, Ordering::SeqCst);
             self.kill_active_process();
         }
-    }
-
-    fn is_skipped(&self, id: u64) -> bool {
-        self.skipped_ids
-            .lock()
-            .map(|g| g.contains(&id))
-            .unwrap_or(false)
     }
 
     pub fn kill_and_cleanup_now(&self) {
@@ -216,12 +217,25 @@ impl WorkerHandle {
                             }
                             ctx_p.request_repaint();
                         }
+                        ProbeCmd::GenerateFilmstrip {
+                            id,
+                            path,
+                            duration_sec,
+                        } => {
+                            if let Some(ref ff) = cached_tools.ffmpeg {
+                                if let Ok(data) = generate_filmstrip(ff, &path, duration_sec) {
+                                    let _ = ev_tx.send(WorkerEvent::FilmstripReady { id, data });
+                                    ctx_p.request_repaint();
+                                }
+                            }
+                        }
                     }
                 }
             });
         }
 
-        // Thread 2: Sequential encoding queue
+        // Thread 2: Single-job encoding executor (UI dispatches next item on completion
+        // so queued items below remain live-editable while active item encodes)
         {
             let ev_tx = event_tx;
             let ctx_e = ctx;
@@ -230,49 +244,16 @@ impl WorkerHandle {
                 while let Ok(cmd) = encode_rx.recv() {
                     match cmd {
                         EncodeCmd::Shutdown => break,
-                        EncodeCmd::StartBatch { ffmpeg_path, jobs } => {
+                        EncodeCmd::StartJob { ffmpeg_path, job } => {
                             ctrl.cancel_batch.store(false, Ordering::SeqCst);
                             ctrl.cancel_item_id.store(0, Ordering::SeqCst);
-                            if let Ok(mut g) = ctrl.skipped_ids.lock() {
-                                g.clear();
-                            }
                             ctrl.encoding_active.store(true, Ordering::SeqCst);
 
-                            let mut completed = 0usize;
-                            let mut failed = 0usize;
-                            let mut batch_cancelled = false;
-
-                            for job in jobs {
-                                if ctrl.cancel_batch.load(Ordering::SeqCst) {
-                                    batch_cancelled = true;
-                                    break;
-                                }
-                                if ctrl.is_skipped(job.id) {
-                                    continue;
-                                }
-                                ctrl.cancel_item_id.store(0, Ordering::SeqCst);
-
-                                let outcome =
-                                    run_encode_job(&ffmpeg_path, &job, &ctrl, &ev_tx, &ctx_e);
-                                match outcome {
-                                    JobOutcome::Done => completed += 1,
-                                    JobOutcome::Error => failed += 1,
-                                    JobOutcome::CancelledItem => {}
-                                    JobOutcome::CancelledBatch => {
-                                        batch_cancelled = true;
-                                        break;
-                                    }
-                                }
-                            }
+                            let _ = run_encode_job(&ffmpeg_path, &job, &ctrl, &ev_tx, &ctx_e);
 
                             ctrl.active_job_id.store(0, Ordering::SeqCst);
                             ctrl.active_pid.store(0, Ordering::SeqCst);
                             ctrl.encoding_active.store(false, Ordering::SeqCst);
-                            let _ = ev_tx.send(WorkerEvent::BatchFinished {
-                                completed,
-                                failed,
-                                cancelled: batch_cancelled,
-                            });
                             ctx_e.request_repaint();
                         }
                     }
@@ -296,6 +277,131 @@ enum JobOutcome {
     CancelledBatch,
 }
 
+fn execute_plan_passes(
+    ffmpeg: &Path,
+    job_id: u64,
+    plan: &EncodePlan,
+    ctrl: &WorkerControl,
+    ev_tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+    combined_log: &mut String,
+) -> Result<u64, JobOutcome> {
+    if let Ok(mut g) = ctrl.active_pass_prefix.lock() {
+        *g = plan.pass_log_prefix.clone();
+    }
+
+    // Pass 1 (only for CPU 2-pass)
+    if let Some(ref p1_args) = plan.pass1_args {
+        let res = run_ffmpeg_step(
+            ffmpeg,
+            p1_args,
+            job_id,
+            plan.effective_duration_sec,
+            Some((1, 2)),
+            ctrl,
+            ev_tx,
+            ctx,
+        );
+        combined_log.push_str(&format!("=== PASS 1/2 ===\n{}\n", res.stderr_log));
+        if res.cancelled_batch || res.cancelled_item {
+            cleanup_after_cancel(&plan.output_path, plan.pass_log_prefix.as_deref(), ctrl);
+            let _ = ev_tx.send(WorkerEvent::Cancelled {
+                id: job_id,
+                batch: res.cancelled_batch,
+            });
+            ctx.request_repaint();
+            return Err(if res.cancelled_batch {
+                JobOutcome::CancelledBatch
+            } else {
+                JobOutcome::CancelledItem
+            });
+        }
+        if !res.success {
+            cleanup_after_cancel(&plan.output_path, plan.pass_log_prefix.as_deref(), ctrl);
+            let summary = extract_error_summary(&res.stderr_log, res.exit_desc);
+            let _ = ev_tx.send(WorkerEvent::Error {
+                id: job_id,
+                summary,
+                log: combined_log.clone(),
+            });
+            ctx.request_repaint();
+            return Err(JobOutcome::Error);
+        }
+    }
+
+    // Pass 2 or Single Pass
+    let pass_tag = if plan.is_two_pass {
+        Some((2, 2))
+    } else {
+        None
+    };
+    let res = run_ffmpeg_step(
+        ffmpeg,
+        &plan.final_args,
+        job_id,
+        plan.effective_duration_sec,
+        pass_tag,
+        ctrl,
+        ev_tx,
+        ctx,
+    );
+    if plan.is_two_pass {
+        combined_log.push_str(&format!("=== PASS 2/2 ===\n{}", res.stderr_log));
+    } else {
+        combined_log.push_str(&res.stderr_log);
+    }
+
+    // Always clean up 2-pass temp logs
+    if let Some(ref prefix) = plan.pass_log_prefix {
+        cleanup_pass_logs(prefix);
+    }
+    if let Ok(mut g) = ctrl.active_pass_prefix.lock() {
+        *g = None;
+    }
+
+    if res.cancelled_batch || res.cancelled_item {
+        cleanup_after_cancel(&plan.output_path, None, ctrl);
+        let _ = ev_tx.send(WorkerEvent::Cancelled {
+            id: job_id,
+            batch: res.cancelled_batch,
+        });
+        ctx.request_repaint();
+        return Err(if res.cancelled_batch {
+            JobOutcome::CancelledBatch
+        } else {
+            JobOutcome::CancelledItem
+        });
+    }
+
+    if !res.success {
+        cleanup_after_cancel(&plan.output_path, None, ctrl);
+        let summary = extract_error_summary(&res.stderr_log, res.exit_desc);
+        let _ = ev_tx.send(WorkerEvent::Error {
+            id: job_id,
+            summary,
+            log: combined_log.clone(),
+        });
+        ctx.request_repaint();
+        return Err(JobOutcome::Error);
+    }
+
+    let out_size = std::fs::metadata(&plan.output_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if out_size == 0 {
+        cleanup_after_cancel(&plan.output_path, None, ctrl);
+        let _ = ev_tx.send(WorkerEvent::Error {
+            id: job_id,
+            summary: "FFmpeg produced an empty output file".to_string(),
+            log: combined_log.clone(),
+        });
+        ctx.request_repaint();
+        return Err(JobOutcome::Error);
+    }
+
+    Ok(out_size)
+}
+
 fn run_encode_job(
     ffmpeg: &Path,
     job: &EncodeJob,
@@ -312,9 +418,6 @@ fn run_encode_job(
     if let Ok(mut g) = ctrl.active_output.lock() {
         *g = Some(job.plan.output_path.clone());
     }
-    if let Ok(mut g) = ctrl.active_pass_prefix.lock() {
-        *g = job.plan.pass_log_prefix.clone();
-    }
 
     let _ = ev_tx.send(WorkerEvent::Started {
         id: job.id,
@@ -323,108 +426,68 @@ fn run_encode_job(
     ctx.request_repaint();
 
     let mut combined_log = String::new();
-
-    // Pass 1 (only for CPU 2-pass)
-    if let Some(ref p1_args) = job.plan.pass1_args {
-        let res = run_ffmpeg_step(
-            ffmpeg,
-            p1_args,
-            job.id,
-            job.duration_sec,
-            Some((1, 2)),
-            ctrl,
-            ev_tx,
-            ctx,
-        );
-        combined_log.push_str(&format!("=== PASS 1/2 ===\n{}\n", res.stderr_log));
-        if res.cancelled_batch || res.cancelled_item {
-            cleanup_after_cancel(&job.plan.output_path, job.plan.pass_log_prefix.as_deref(), ctrl);
-            let _ = ev_tx.send(WorkerEvent::Cancelled { id: job.id });
-            ctx.request_repaint();
-            return if res.cancelled_batch {
-                JobOutcome::CancelledBatch
-            } else {
-                JobOutcome::CancelledItem
-            };
-        }
-        if !res.success {
-            cleanup_after_cancel(&job.plan.output_path, job.plan.pass_log_prefix.as_deref(), ctrl);
-            let summary = extract_error_summary(&res.stderr_log, res.exit_desc);
-            let _ = ev_tx.send(WorkerEvent::Error {
-                id: job.id,
-                summary,
-                log: combined_log,
-            });
-            ctx.request_repaint();
-            return JobOutcome::Error;
-        }
-    }
-
-    // Pass 2 or Single Pass
-    let pass_tag = if job.plan.is_two_pass {
-        Some((2, 2))
-    } else {
-        None
-    };
-    let res = run_ffmpeg_step(
+    let mut out_size = match execute_plan_passes(
         ffmpeg,
-        &job.plan.final_args,
         job.id,
-        job.duration_sec,
-        pass_tag,
+        &job.plan,
         ctrl,
         ev_tx,
         ctx,
-    );
-    if job.plan.is_two_pass {
-        combined_log.push_str(&format!("=== PASS 2/2 ===\n{}", res.stderr_log));
-    } else {
-        combined_log.push_str(&res.stderr_log);
-    }
+        &mut combined_log,
+    ) {
+        Ok(sz) => sz,
+        Err(outcome) => return outcome,
+    };
 
-    // Always clean up 2-pass temp logs
-    if let Some(ref prefix) = job.plan.pass_log_prefix {
-        cleanup_pass_logs(prefix);
-    }
-    if let Ok(mut g) = ctrl.active_pass_prefix.lock() {
-        *g = None;
-    }
+    // Automatic 1-shot overshoot retry when Target Size output slightly exceeds limit (e.g. NVENC VBR burst)
+    if let (Some(limit), Some(planned_vbps), Some(ref spec)) = (
+        job.plan.target_bytes_limit,
+        job.plan.planned_video_bps,
+        &job.retry_spec,
+    ) {
+        if out_size > limit && planned_vbps > 110_000 {
+            let scale = (limit as f64 / out_size as f64) * 0.94;
+            let retry_vbps = ((planned_vbps as f64 * scale) as u64).max(100_000);
+            if retry_vbps < planned_vbps {
+                combined_log.push_str(&format!(
+                    "\n=== OVERSHOOT RETRY ({} > {} B, bitrate {} -> {} bps) ===\n",
+                    out_size, limit, planned_vbps, retry_vbps
+                ));
+                let _ = ev_tx.send(WorkerEvent::Progress {
+                    id: job.id,
+                    pct: 0.0,
+                    speed: "RETRY".to_string(),
+                    eta_sec: None,
+                    pass: None,
+                });
+                ctx.request_repaint();
 
-    if res.cancelled_batch || res.cancelled_item {
-        cleanup_after_cancel(&job.plan.output_path, None, ctrl);
-        let _ = ev_tx.send(WorkerEvent::Cancelled { id: job.id });
-        ctx.request_repaint();
-        return if res.cancelled_batch {
-            JobOutcome::CancelledBatch
-        } else {
-            JobOutcome::CancelledItem
-        };
-    }
-
-    if !res.success {
-        cleanup_after_cancel(&job.plan.output_path, None, ctrl);
-        let summary = extract_error_summary(&res.stderr_log, res.exit_desc);
-        let _ = ev_tx.send(WorkerEvent::Error {
-            id: job.id,
-            summary,
-            log: combined_log,
-        });
-        ctx.request_repaint();
-        return JobOutcome::Error;
-    }
-
-    let out_size = std::fs::metadata(&job.plan.output_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if out_size == 0 {
-        cleanup_after_cancel(&job.plan.output_path, None, ctrl);
-        let _ = ev_tx.send(WorkerEvent::Error {
-            id: job.id,
-            summary: "FFmpeg produced an empty output file".to_string(),
-            log: combined_log,
-        });
-        ctx.request_repaint();
-        return JobOutcome::Error;
+                let mut dummy_reserved = HashSet::new();
+                let retry_plan = build_encode_plan(
+                    job.id.wrapping_add(1_000_000),
+                    &spec.input_path,
+                    &spec.media,
+                    &spec.cfg,
+                    &spec.encoders,
+                    &spec.edits,
+                    Some(retry_vbps),
+                    Some(job.plan.output_path.clone()),
+                    &mut dummy_reserved,
+                );
+                match execute_plan_passes(
+                    ffmpeg,
+                    job.id,
+                    &retry_plan,
+                    ctrl,
+                    ev_tx,
+                    ctx,
+                    &mut combined_log,
+                ) {
+                    Ok(retry_sz) => out_size = retry_sz,
+                    Err(outcome) => return outcome,
+                }
+            }
+        }
     }
 
     if let Ok(mut g) = ctrl.active_output.lock() {
@@ -766,13 +829,5 @@ mod tests {
         assert!((parse_progress_hms("00:01:12.500000").unwrap() - 72.5).abs() < 0.001);
         let eta = compute_eta(100.0, 50.0, Some(2.0), 25.0, None).unwrap();
         assert!((eta - 25.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn skipped_item_tracked_in_worker_control() {
-        let ctrl = WorkerControl::new();
-        assert!(!ctrl.is_skipped(42));
-        ctrl.cancel_or_skip_item(42);
-        assert!(ctrl.is_skipped(42));
     }
 }
