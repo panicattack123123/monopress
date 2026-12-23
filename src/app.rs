@@ -15,7 +15,9 @@ use mono_core::theme::{
     BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use mono_core::updater::UpdaterHandle;
-use mono_core::widgets::{mini_tag, mono_card, toast_overlay, update_badge_button};
+use mono_core::widgets::{
+    mini_tag, mono_card, toast_overlay, update_badge_interactive, update_modal_overlay,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::config::{
@@ -841,18 +843,8 @@ impl MonopressApp {
                             self.show_settings = !self.show_settings;
                         }
 
-                        if let Some(ref info) = upd.info {
-                            update_badge_button(
-                                ui,
-                                info,
-                                &self.config.skipped_update_tag,
-                                lang.pick(
-                                    "Доступно обновление на GitHub Releases — открыть",
-                                    "New release available on GitHub — click to open",
-                                ),
-                                24.0,
-                            );
-                        }
+                        let _ = &upd;
+                        update_badge_interactive(ui, &self.updater, lang == crate::i18n::Lang::Ru, 24.0);
 
                         let avail = ui.available_size();
                         if avail.x > 12.0 {
@@ -2183,6 +2175,16 @@ impl eframe::App for MonopressApp {
 
         if let Some((ref msg, _)) = self.status_toast {
             toast_overlay(ctx, "monopress_toast", msg);
+        }
+
+        let mut restart_for_update = false;
+        let is_ru = self.config.lang == crate::i18n::Lang::Ru;
+        update_modal_overlay(ctx, &self.updater, "monopress", is_ru, || {
+            restart_for_update = true;
+        });
+        if restart_for_update {
+            self.quit_app(ctx);
+            return;
         }
 
         if self.pending_reveal {

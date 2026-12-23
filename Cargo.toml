@@ -1,6 +1,6 @@
 [package]
 name = "monopress"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Minimalist native Windows video compressor in the mono ecosystem"
 license = "MIT"

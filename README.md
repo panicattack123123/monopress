@@ -1,6 +1,13 @@
 # monopress
 
-Minimalist monochrome native Windows 11 video compressor in Rust — built for hitting exact Discord / Telegram file-size limits with hardware-accelerated GPU encoding (`NVENC`, `QSV`, `AMF`) or accurate 2-pass CPU encoding (`libx264`, `libx265`, `libsvtav1`).
+Minimalist monochrome native Windows 11 video compressor in Rust — built for hitting exact Discord / Telegram file-size limits with hardware-accelerated GPU encoding (`NVENC`, `QSV`, `AMF`) or accurate 2-pass CPU encoding (`libx264`, `libx265`, `libsvtav1`), plus built-in 1-click SHA-256 auto-updates.
+
+[![Download](https://img.shields.io/badge/Download-Latest_.exe-FAFAFA?style=flat-square&labelColor=09090B)](https://github.com/panicattack123123/monopress/releases/latest)
+[![monohub](https://img.shields.io/badge/Install_via-monohub-18181B?style=flat-square&labelColor=09090B)](https://github.com/panicattack123123/monohub/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows_11-18181B?style=flat-square&labelColor=09090B)](https://panicattack123123.github.io/mono/)
+[![License](https://img.shields.io/badge/License-MIT-18181B?style=flat-square&labelColor=09090B)](LICENSE)
+
+![monopress screenshot](assets/screenshot.png)
 
 ## Features
 

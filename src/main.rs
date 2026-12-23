@@ -18,6 +18,8 @@ use eframe::egui;
 use win::{stage_ipc_paths, SingleInstanceGuard};
 
 fn main() -> eframe::Result<()> {
+    mono_core::updater::cleanup_old_update_files();
+
     let mut start_minimized = false;
     let mut cli_paths: Vec<PathBuf> = Vec::new();
 
