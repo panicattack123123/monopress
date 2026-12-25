@@ -254,7 +254,8 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(raw.trim_start_matches('\u{feff}'))
+            {
                 cfg.sanitize();
                 return cfg;
             }
@@ -263,10 +264,8 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
-        let dir = Self::data_dir();
-        let _ = std::fs::create_dir_all(&dir);
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::config_path(), json);
+            let _ = mono_core::win::atomic_write(&Self::config_path(), json.as_bytes());
         }
     }
 
@@ -289,5 +288,28 @@ impl AppConfig {
                 self.custom_ffmpeg_dir = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_sanitize_clamps_invalid_values() {
+        let mut cfg = AppConfig {
+            target_mb: f64::NAN,
+            crf: 99,
+            ratio_pct: 33,
+            custom_output_dir: Some("   ".into()),
+            custom_ffmpeg_dir: Some("".into()),
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert!((cfg.target_mb - 10.0).abs() < 1e-6);
+        assert_eq!(cfg.crf, 34);
+        assert_eq!(cfg.ratio_pct, 50);
+        assert!(cfg.custom_output_dir.is_none());
+        assert!(cfg.custom_ffmpeg_dir.is_none());
     }
 }

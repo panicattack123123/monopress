@@ -10,10 +10,7 @@ use eframe::egui::{
     Pos2, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
     ViewportCommand,
 };
-use mono_core::theme::{
-    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS, BG_CARD,
-    BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use mono_core::theme::{active_tokens, font_mono_medium, handle_frameless_resize, ThemeSync};
 use mono_core::updater::UpdaterHandle;
 use mono_core::widgets::{
     mini_tag, mono_card, toast_overlay, update_badge_interactive, update_modal_overlay,
@@ -32,7 +29,8 @@ use crate::probe::{
 };
 use crate::tray::{AppTray, TrayAction};
 use crate::win::{
-    apply_dwm_style, collect_video_files, copy_file_to_clipboard, drain_ipc_paths, hide_hwnd,
+    apply_dwm_style_for_theme, collect_video_files, copy_file_to_clipboard, drain_ipc_paths,
+    hide_hwnd,
     is_autostart_enabled, is_context_menu_enabled, is_window_visible, open_folder,
     open_in_explorer, park_hwnd_offscreen, pick_folder, pick_video_files,
     position_hwnd_on_cursor_monitor, set_autostart, set_context_menu, should_hide_child_tray,
@@ -148,9 +146,12 @@ pub struct MonopressApp {
     status_toast: Option<(String, Instant)>,
 
     _instance_guard: Arc<SingleInstanceGuard>,
+    _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    shutdown_requested: Arc<AtomicBool>,
     instance_rx: Receiver<InstanceSignal>,
     tray: Option<AppTray>,
     updater: UpdaterHandle,
+    theme: ThemeSync,
     visible_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     check_updates_flag: Arc<AtomicBool>,
@@ -175,11 +176,7 @@ impl MonopressApp {
         initial_paths: Vec<PathBuf>,
         start_minimized: bool,
     ) -> Self {
-        configure_fonts_and_style(
-            &cc.egui_ctx,
-            include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-        );
+        let theme = ThemeSync::load_and_apply(&cc.egui_ctx);
 
         let hwnd = cc
             .window_handle()
@@ -194,7 +191,7 @@ impl MonopressApp {
             park_hwnd_offscreen(hwnd);
         } else {
             position_hwnd_on_cursor_monitor(hwnd);
-            apply_dwm_style(hwnd);
+            apply_dwm_style_for_theme(hwnd, theme.tokens.is_dark, theme.tokens.border_colorref());
         }
 
         let visible_flag = Arc::new(AtomicBool::new(!start_minimized));
@@ -268,6 +265,17 @@ impl MonopressApp {
         let autostart_cached = is_autostart_enabled();
         let context_menu_cached = is_context_menu_enabled();
 
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let _shutdown_listener = mono_core::win::GracefulShutdownListener::spawn({
+            let flag = shutdown_requested.clone();
+            let ctx_s = cc.egui_ctx.clone();
+            move || {
+                flag.store(true, Ordering::SeqCst);
+                wake_hidden_hwnd(hwnd);
+                ctx_s.request_repaint();
+            }
+        });
+
         let mut app = Self {
             config,
             custom_val_text,
@@ -285,9 +293,12 @@ impl MonopressApp {
             context_menu_cached,
             status_toast: None,
             _instance_guard: guard,
+            _shutdown_listener,
+            shutdown_requested,
             instance_rx,
             tray,
             updater,
+            theme,
             visible_flag,
             stop_flag,
             check_updates_flag,
@@ -469,8 +480,8 @@ impl MonopressApp {
         let lang = self.config.lang;
         if let Some(ref tray) = self.tray {
             tray.set_tooltip(lang.pick(
-                "monopress — сжатие видео",
-                "monopress — video compressor",
+                "mono.press — сжатие видео",
+                "mono.press — video compressor",
             ));
         }
         if cancelled {
@@ -488,14 +499,20 @@ impl MonopressApp {
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
         self.visible_flag.store(show, Ordering::Relaxed);
         if show {
+            self.theme.sync_now(ctx, self.hwnd);
             if !self.was_visible {
                 self.was_visible = true;
                 self.pending_reveal = true;
                 self.dwm_applied = false;
+                wake_hidden_hwnd(self.hwnd);
                 ctx.request_repaint();
             } else {
                 show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(
+                    self.hwnd,
+                    self.theme.tokens.is_dark,
+                    self.theme.tokens.border_colorref(),
+                );
                 self.dwm_applied = true;
                 self.repaint_burst = 2;
                 ctx.request_repaint();
@@ -550,8 +567,13 @@ impl MonopressApp {
                         self.was_visible = false;
                         self.set_visible(ctx, true);
                     } else if self.startup_stage >= 2 {
+                        self.theme.sync_now(ctx, self.hwnd);
                         show_hwnd_on_cursor_monitor(self.hwnd, false);
-                        apply_dwm_style(self.hwnd);
+                        apply_dwm_style_for_theme(
+                            self.hwnd,
+                            self.theme.tokens.is_dark,
+                            self.theme.tokens.border_colorref(),
+                        );
                         self.dwm_applied = true;
                         self.repaint_burst = 2;
                     }
@@ -679,7 +701,7 @@ impl MonopressApp {
                     }
                     if let Some(ref tray) = self.tray {
                         tray.set_tooltip(&format!(
-                            "monopress · {}%",
+                            "mono.press · {}%",
                             (pct * 100.0).round() as u32
                         ));
                     }
@@ -772,14 +794,17 @@ impl MonopressApp {
 
     fn render_top_bar(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
+        let th = self.theme.tokens;
+        let is_encoding = self.batch_active || self.worker.control.is_encoding();
+        let dot_col = if is_encoding { th.ok } else { th.muted };
         let upd = self.updater.snapshot();
 
         egui::TopBottomPanel::top("monopress_top")
             .frame(
                 Frame::none()
-                    .fill(BG_CANVAS)
+                    .fill(th.bg)
                     .inner_margin(Margin::symmetric(14.0, 9.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                    .stroke(Stroke::new(1.0_f32, th.border)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -789,17 +814,12 @@ impl MonopressApp {
                         .horizontal(|ui| {
                             let (dot_rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            ui.painter().rect_filled(
-                                dot_rect.shrink(1.0),
-                                Rounding::same(3.0),
-                                TEXT_PRIMARY,
-                            );
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
                             ui.add_space(2.0);
                             ui.label(
-                                RichText::new("monopress")
-                                    .font(FontId::new(14.0, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY)
-                                    .strong(),
+                                RichText::new("mono.press")
+                                    .font(font_mono_medium(14.0))
+                                    .color(th.text),
                             );
                         })
                         .response
@@ -817,7 +837,7 @@ impl MonopressApp {
                             14.0,
                             false,
                             true,
-                            lang.pick("Закрыть monopress", "Quit monopress"),
+                            lang.pick("Закрыть mono.press", "Quit mono.press"),
                         ) {
                             self.quit_app(ctx);
                         }
@@ -861,6 +881,7 @@ impl MonopressApp {
 
     fn render_settings_drawer(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
+        let th = self.theme.tokens;
         let mut dirty = false;
 
         mono_card(ui, |ui| {
@@ -1029,7 +1050,7 @@ impl MonopressApp {
                         &mut self.config.two_pass,
                         RichText::new("2-pass / Multipass")
                             .font(FontId::new(11.0, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     )
                     .changed()
                 {
@@ -1040,7 +1061,7 @@ impl MonopressApp {
                         &mut self.config.auto_downscale,
                         RichText::new(lang.pick("Авто 720p/30fps", "Auto downscale"))
                             .font(FontId::new(11.0, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     )
                     .on_hover_text(lang.pick(
                         "Снижать разрешение и FPS, если битрейт слишком низкий",
@@ -1055,7 +1076,7 @@ impl MonopressApp {
                         &mut self.config.strip_metadata,
                         RichText::new(lang.pick("Без метаданных", "Strip metadata"))
                             .font(FontId::new(11.0, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     )
                     .changed()
                 {
@@ -1066,7 +1087,7 @@ impl MonopressApp {
                         &mut self.config.auto_copy_output,
                         RichText::new(lang.pick("Автокопировать файл", "Auto-copy file"))
                             .font(FontId::new(11.0, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     )
                     .on_hover_text(lang.pick(
                         "Копировать готовый файл в буфер (Ctrl+V в Discord/Telegram)",
@@ -1081,7 +1102,7 @@ impl MonopressApp {
                         &mut self.config.overwrite_existing,
                         RichText::new(lang.pick("Перезаписывать", "Overwrite"))
                             .font(FontId::new(11.0, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     )
                     .changed()
                 {
@@ -1093,7 +1114,7 @@ impl MonopressApp {
             ui.painter().hline(
                 ui.available_rect_before_wrap().x_range(),
                 ui.cursor().top(),
-                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                Stroke::new(1.0_f32, th.border),
             );
             ui.add_space(4.0);
 
@@ -1105,11 +1126,11 @@ impl MonopressApp {
                         &mut ctx_menu,
                         RichText::new(lang.pick("Меню Проводника", "Explorer menu"))
                             .font(FontId::new(11.0, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     )
                     .changed()
                 {
-                    let label = lang.pick("Сжать через monopress", "Compress with monopress");
+                    let label = lang.pick("Сжать через mono.press", "Compress with mono.press");
                     match set_context_menu(ctx_menu, label) {
                         Ok(()) => {
                             self.context_menu_cached = ctx_menu;
@@ -1129,7 +1150,7 @@ impl MonopressApp {
                         &mut auto,
                         RichText::new(lang.pick("Автозапуск", "Autostart"))
                             .font(FontId::new(11.0, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     )
                     .changed()
                 {
@@ -1151,7 +1172,7 @@ impl MonopressApp {
                         let label = self
                             .config
                             .lang
-                            .pick("Сжать через monopress", "Compress with monopress");
+                            .pick("Сжать через mono.press", "Compress with mono.press");
                         let _ = set_context_menu(true, label);
                     }
                     dirty = true;
@@ -1185,7 +1206,7 @@ impl MonopressApp {
                     ui.label(
                         RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                             .font(FontId::new(10.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(th.muted),
                     );
                 });
             });
@@ -1200,11 +1221,12 @@ impl MonopressApp {
 
     fn render_ffmpeg_missing_banner(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
+        let th = self.theme.tokens;
         mono_card(ui, |ui| {
             ui.label(
                 RichText::new(lang.pick("FFmpeg не найден", "FFmpeg not found"))
                     .font(FontId::new(12.0, FontFamily::Proportional))
-                    .color(TEXT_PRIMARY)
+                    .color(th.warn)
                     .strong(),
             );
             ui.add_space(3.0);
@@ -1214,7 +1236,7 @@ impl MonopressApp {
                     "Place ffmpeg.exe next to monopress.exe, in %LOCALAPPDATA%\\mono\\bin, or in PATH.",
                 ))
                 .font(FontId::new(10.5, FontFamily::Proportional))
-                .color(TEXT_SECONDARY),
+                .color(th.muted),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1244,13 +1266,21 @@ impl MonopressApp {
 
     fn render_empty_state(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
+        let th = self.theme.tokens;
         let avail = ui.available_size();
         let zone_h = (avail.y - 4.0).max(200.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(avail.x, zone_h), Sense::hover());
 
         ui.painter()
-            .rect_filled(rect, Rounding::same(12.0), BG_CARD);
-        paint_dashed_rounded_rect(ui.painter(), rect.shrink(1.0), 12.0, BORDER_STRONG, 6.0, 5.0);
+            .rect_filled(rect, Rounding::same(th.radius_card), th.surface);
+        paint_dashed_rounded_rect(
+            ui.painter(),
+            rect.shrink(1.0),
+            th.radius_card,
+            th.border_strong,
+            6.0,
+            5.0,
+        );
 
         let center = rect.center();
         let mut child_ui = ui.new_child(
@@ -1263,30 +1293,30 @@ impl MonopressApp {
         );
 
         let (icon_rect, _) = child_ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-        paint_compress_glyph(child_ui.painter(), icon_rect, TEXT_SECONDARY);
+        paint_compress_glyph(child_ui.painter(), icon_rect, th.muted);
         child_ui.add_space(10.0);
 
         child_ui.label(
             RichText::new(lang.pick("Перетащите видео сюда", "Drop video here"))
                 .font(FontId::new(14.5, FontFamily::Proportional))
-                .color(TEXT_PRIMARY),
+                .color(th.text),
         );
         child_ui.add_space(4.0);
         child_ui.label(
             RichText::new(".mp4 · .mkv · .mov · .avi · .webm · .flv")
                 .font(FontId::new(10.0, FontFamily::Monospace))
-                .color(TEXT_MUTED),
+                .color(th.muted),
         );
         child_ui.add_space(14.0);
 
         let select_btn = egui::Button::new(
             RichText::new(lang.pick("Выбрать файлы", "Select files"))
                 .font(FontId::new(12.0, FontFamily::Proportional))
-                .color(TEXT_PRIMARY),
+                .color(th.text),
         )
-        .fill(BG_SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-        .rounding(Rounding::same(8.0))
+        .fill(th.elevated)
+        .stroke(Stroke::new(1.0_f32, th.border_strong))
+        .rounding(Rounding::same(th.radius_control))
         .min_size(Vec2::new(132.0, 32.0));
 
         if child_ui.add(select_btn).clicked() {
@@ -1302,6 +1332,7 @@ impl MonopressApp {
 
     fn render_queue_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let lang = self.config.lang;
+        let th = self.theme.tokens;
         let is_encoding = self.batch_active || self.worker.control.is_encoding();
         let done_count = self.queue.iter().filter(|i| i.is_done()).count();
         let global_mute = self.config.audio == AudioOption::Mute;
@@ -1315,7 +1346,7 @@ impl MonopressApp {
                     self.queue.len()
                 ))
                 .font(FontId::new(11.0, FontFamily::Monospace))
-                .color(TEXT_MUTED),
+                .color(th.muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -1371,7 +1402,7 @@ impl MonopressApp {
                             ui.label(
                                 RichText::new(name_truncated)
                                     .font(FontId::new(12.5, FontFamily::Proportional))
-                                    .color(TEXT_PRIMARY)
+                                    .color(th.text)
                                     .strong(),
                             )
                             .on_hover_text(item.input_path.to_string_lossy().to_string());
@@ -1380,7 +1411,7 @@ impl MonopressApp {
                                 ui.label(
                                     RichText::new(media.resolution_badge())
                                         .font(FontId::new(10.0, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(th.muted),
                                 );
                             }
 
@@ -1512,7 +1543,7 @@ impl MonopressApp {
                                     ui.label(
                                         RichText::new(lang.pick("Анализ...", "Probing..."))
                                             .font(FontId::new(10.5, FontFamily::Monospace))
-                                            .color(TEXT_MUTED),
+                                            .color(th.muted),
                                     );
                                 }
                                 ItemStatus::ProbeFailed(err) => {
@@ -1523,7 +1554,7 @@ impl MonopressApp {
                                             truncate_chars(err, 42)
                                         ))
                                         .font(FontId::new(10.5, FontFamily::Monospace))
-                                        .color(TEXT_SECONDARY),
+                                        .color(th.danger),
                                     );
                                 }
                                 ItemStatus::Queued | ItemStatus::Cancelled => {
@@ -1568,7 +1599,7 @@ impl MonopressApp {
                                     ui.label(
                                         RichText::new(meta_line)
                                             .font(FontId::new(10.5, FontFamily::Monospace))
-                                            .color(TEXT_SECONDARY),
+                                            .color(th.muted),
                                     );
 
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1582,7 +1613,7 @@ impl MonopressApp {
                                                             9.5,
                                                             FontFamily::Monospace,
                                                         ))
-                                                        .color(TEXT_MUTED),
+                                                        .color(th.muted),
                                                 );
                                             } else if e.already_smaller_than_target {
                                                 ui.label(
@@ -1591,7 +1622,7 @@ impl MonopressApp {
                                                             9.5,
                                                             FontFamily::Monospace,
                                                         ))
-                                                        .color(TEXT_MUTED),
+                                                        .color(th.muted),
                                                 );
                                             } else if e.too_long_for_target {
                                                 ui.label(
@@ -1600,7 +1631,7 @@ impl MonopressApp {
                                                             9.5,
                                                             FontFamily::Monospace,
                                                         ))
-                                                        .color(TEXT_MUTED),
+                                                        .color(th.muted),
                                                 );
                                             } else if e.audio_auto_lowered {
                                                 ui.label(
@@ -1609,7 +1640,7 @@ impl MonopressApp {
                                                             9.5,
                                                             FontFamily::Monospace,
                                                         ))
-                                                        .color(TEXT_MUTED),
+                                                        .color(th.muted),
                                                 );
                                             }
                                         }
@@ -1617,7 +1648,7 @@ impl MonopressApp {
                                             ui.label(
                                                 RichText::new("MUTE")
                                                     .font(FontId::new(9.5, FontFamily::Monospace))
-                                                    .color(TEXT_PRIMARY),
+                                                    .color(th.text),
                                             );
                                         }
                                     });
@@ -1635,7 +1666,7 @@ impl MonopressApp {
                                                 "Fitting to target limit...",
                                             ))
                                             .font(FontId::new(10.5, FontFamily::Monospace))
-                                            .color(TEXT_PRIMARY),
+                                            .color(th.text),
                                         );
                                     } else {
                                         let mut parts =
@@ -1652,7 +1683,7 @@ impl MonopressApp {
                                         ui.label(
                                             RichText::new(parts.join(" · "))
                                                 .font(FontId::new(10.5, FontFamily::Monospace))
-                                                .color(TEXT_PRIMARY),
+                                                .color(th.text),
                                         );
                                     }
                                 }
@@ -1670,7 +1701,7 @@ impl MonopressApp {
                                     ui.label(
                                         RichText::new(txt)
                                             .font(FontId::new(10.5, FontFamily::Monospace))
-                                            .color(TEXT_PRIMARY),
+                                            .color(th.text),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         mini_tag(ui, lang.pick("ГОТОВО", "DONE"));
@@ -1680,7 +1711,7 @@ impl MonopressApp {
                                     ui.label(
                                         RichText::new(truncate_chars(summary, 48))
                                             .font(FontId::new(10.5, FontFamily::Monospace))
-                                            .color(TEXT_SECONDARY),
+                                            .color(th.danger),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         mini_tag(ui, "ERR");
@@ -1689,18 +1720,18 @@ impl MonopressApp {
                             }
                         });
 
-                        // Row 3: Thin 3px monochrome progress bar
+                        // Row 3: Thin 3px progress bar
                         let (bar_pct, bar_col) = match &item.status {
-                            ItemStatus::Encoding { pct, .. } => (*pct, TEXT_PRIMARY),
-                            ItemStatus::Done { .. } => (1.0, TEXT_SECONDARY),
-                            _ => (0.0, BAR_EMPTY),
+                            ItemStatus::Encoding { pct, .. } => (*pct, th.accent),
+                            ItemStatus::Done { .. } => (1.0, th.ok),
+                            _ => (0.0, th.elevated),
                         };
                         let (bar_rect, _) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 3.0),
                             Sense::hover(),
                         );
                         ui.painter()
-                            .rect_filled(bar_rect, Rounding::same(2.0), BAR_EMPTY);
+                            .rect_filled(bar_rect, Rounding::same(2.0), th.elevated);
                         if bar_pct > 0.0 {
                             let fill_w = (bar_rect.width() * bar_pct.clamp(0.0, 1.0)).max(3.0);
                             let fill_rect = Rect::from_min_size(
@@ -1721,8 +1752,8 @@ impl MonopressApp {
                             if let Some(ref log_text) = item.log {
                                 ui.add_space(3.0);
                                 Frame::none()
-                                    .fill(BG_CANVAS)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .fill(th.bg)
+                                    .stroke(Stroke::new(1.0_f32, th.border))
                                     .rounding(Rounding::same(6.0))
                                     .inner_margin(Margin::same(8.0))
                                     .show(ui, |ui| {
@@ -1737,7 +1768,7 @@ impl MonopressApp {
                                                                 9.5,
                                                                 FontFamily::Monospace,
                                                             ))
-                                                            .color(TEXT_MUTED),
+                                                            .color(th.muted),
                                                     )
                                                     .selectable(true),
                                                 );
@@ -1778,6 +1809,7 @@ impl MonopressApp {
     /// + single CTA row (`● NVENC` / `○ CPU` + `Compress (N)`).
     fn render_bottom_panel(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
+        let th = self.theme.tokens;
         let is_encoding = self.batch_active || self.worker.control.is_encoding();
         let ready_count = self.queue.iter().filter(|i| i.is_ready_to_compress()).count();
         let mut dirty = false;
@@ -1785,9 +1817,9 @@ impl MonopressApp {
         egui::TopBottomPanel::bottom("monopress_bottom")
             .frame(
                 Frame::none()
-                    .fill(Color32::from_rgb(11, 11, 14))
+                    .fill(th.surface)
                     .inner_margin(Margin::symmetric(14.0, 11.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                    .stroke(Stroke::new(1.0_f32, th.border)),
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 9.0;
@@ -1831,20 +1863,12 @@ impl MonopressApp {
                     }
 
                     // Card 3: Custom (inline editable MB / CRF / %)
-                    let custom_fill = if is_custom {
-                        Color32::from_rgb(23, 23, 29)
-                    } else {
-                        Color32::from_rgb(15, 15, 19)
-                    };
-                    let custom_stroke = if is_custom {
-                        Color32::from_rgb(228, 228, 231)
-                    } else {
-                        Color32::from_rgb(30, 30, 36)
-                    };
+                    let custom_fill = if is_custom { th.elevated } else { th.bg };
+                    let custom_stroke = if is_custom { th.accent } else { th.border };
                     Frame::none()
                         .fill(custom_fill)
                         .stroke(Stroke::new(1.0_f32, custom_stroke))
-                        .rounding(Rounding::same(9.0))
+                        .rounding(Rounding::same(th.radius_card))
                         .inner_margin(Margin::symmetric(9.0, 7.0))
                         .show(&mut cols[2], |ui| {
                             ui.set_width(ui.available_width());
@@ -1855,11 +1879,7 @@ impl MonopressApp {
                                 ui.label(
                                     RichText::new(lang.pick("Свой", "Custom"))
                                         .font(FontId::new(12.0, FontFamily::Proportional))
-                                        .color(if is_custom {
-                                            TEXT_PRIMARY
-                                        } else {
-                                            Color32::from_rgb(228, 228, 231)
-                                        })
+                                        .color(if is_custom { th.text } else { th.muted })
                                         .strong(),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1929,7 +1949,7 @@ impl MonopressApp {
                                 ui.label(
                                     RichText::new(unit)
                                         .font(FontId::new(10.5, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(th.muted),
                                 );
                             });
                         });
@@ -1970,12 +1990,12 @@ impl MonopressApp {
                         let cancel_btn = egui::Button::new(
                             RichText::new(lang.pick("Отмена", "Cancel"))
                                 .font(FontId::new(12.5, FontFamily::Proportional))
-                                .color(TEXT_PRIMARY)
+                                .color(th.danger)
                                 .strong(),
                         )
-                        .fill(BG_SURFACE)
-                        .stroke(Stroke::new(1.2_f32, TEXT_PRIMARY))
-                        .rounding(Rounding::same(8.0))
+                        .fill(th.surface)
+                        .stroke(Stroke::new(1.0_f32, th.danger))
+                        .rounding(Rounding::same(th.radius_control))
                         .min_size(Vec2::new(cta_w, 36.0));
                         if ui.add(cancel_btn).clicked() {
                             self.worker.control.cancel_all();
@@ -1990,19 +2010,15 @@ impl MonopressApp {
                         let cta_btn = egui::Button::new(
                             RichText::new(cta_text)
                                 .font(FontId::new(12.5, FontFamily::Proportional))
-                                .color(if can_start { BG_CANVAS } else { TEXT_MUTED })
+                                .color(if can_start { th.accent_fg } else { th.muted })
                                 .strong(),
                         )
-                        .fill(if can_start { TEXT_PRIMARY } else { BG_SURFACE })
+                        .fill(if can_start { th.accent } else { th.elevated })
                         .stroke(Stroke::new(
                             1.0_f32,
-                            if can_start {
-                                TEXT_PRIMARY
-                            } else {
-                                BORDER_SUBTLE
-                            },
+                            if can_start { th.accent } else { th.border },
                         ))
-                        .rounding(Rounding::same(8.0))
+                        .rounding(Rounding::same(th.radius_control))
                         .min_size(Vec2::new(cta_w, 36.0));
                         if ui.add_enabled(can_start, cta_btn).clicked() {
                             self.start_compression();
@@ -2018,22 +2034,24 @@ impl MonopressApp {
 
     fn render_drop_overlay(&self, ctx: &egui::Context) {
         let lang = self.config.lang;
+        let th = self.theme.tokens;
         let screen = ctx.screen_rect();
+        let scrim = Color32::from_rgba_unmultiplied(th.bg.r(), th.bg.g(), th.bg.b(), 232);
         egui::Area::new(Id::new("monopress_drop_overlay"))
             .fixed_pos(screen.min)
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
                 let painter = ui.painter();
-                painter.rect_filled(screen, Rounding::same(0.0), Color32::from_black_alpha(205));
+                painter.rect_filled(screen, Rounding::same(0.0), scrim);
                 let inner = screen.shrink(14.0);
-                paint_dashed_rounded_rect(painter, inner, 12.0, TEXT_PRIMARY, 8.0, 6.0);
+                paint_dashed_rounded_rect(painter, inner, th.radius_card, th.accent, 8.0, 6.0);
                 painter.text(
                     screen.center(),
                     Align2::CENTER_CENTER,
                     lang.pick("Отпустите, чтобы добавить в очередь", "Drop to add to queue"),
                     FontId::new(14.5, FontFamily::Proportional),
-                    TEXT_PRIMARY,
+                    th.text,
                 );
             });
     }
@@ -2041,11 +2059,15 @@ impl MonopressApp {
 
 impl eframe::App for MonopressApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        clear_color()
+        self.theme.tokens.clear_color()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
+        if self.shutdown_requested.swap(false, Ordering::SeqCst) {
+            self.quit_app(ctx);
+            return;
+        }
         if self.force_quit {
             return;
         }
@@ -2081,8 +2103,13 @@ impl eframe::App for MonopressApp {
                 hide_hwnd(self.hwnd);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
+                self.theme.sync_now(ctx, self.hwnd);
                 show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(
+                    self.hwnd,
+                    self.theme.tokens.is_dark,
+                    self.theme.tokens.border_colorref(),
+                );
                 self.dwm_applied = true;
                 self.repaint_burst = 3;
             }
@@ -2104,20 +2131,33 @@ impl eframe::App for MonopressApp {
             }
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
+            self.theme.sync_now(ctx, self.hwnd);
             show_hwnd_on_cursor_monitor(self.hwnd, false);
-            apply_dwm_style(self.hwnd);
+            apply_dwm_style_for_theme(
+                self.hwnd,
+                self.theme.tokens.is_dark,
+                self.theme.tokens.border_colorref(),
+            );
             self.dwm_applied = true;
             self.was_visible = true;
             self.repaint_burst = 2;
         }
 
         if is_vis && !self.pending_reveal && !self.dwm_applied {
-            apply_dwm_style(self.hwnd);
+            apply_dwm_style_for_theme(
+                self.hwnd,
+                self.theme.tokens.is_dark,
+                self.theme.tokens.border_colorref(),
+            );
             self.dwm_applied = true;
         }
 
         if is_vis && !self.pending_reveal {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) && !ctx.wants_keyboard_input() {
+            self.theme.poll(ctx, self.hwnd);
+            if ctx.input(|i| i.key_pressed(Key::Escape))
+                && !ctx.wants_keyboard_input()
+                && !self.updater.snapshot().modal_open
+            {
                 if self.show_settings {
                     self.show_settings = false;
                 } else if self.tray.is_some() {
@@ -2148,7 +2188,7 @@ impl eframe::App for MonopressApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
-                    .fill(BG_CANVAS)
+                    .fill(self.theme.tokens.bg)
                     .inner_margin(Margin::symmetric(14.0, 10.0)),
             )
             .show(ctx, |ui| {
@@ -2179,7 +2219,7 @@ impl eframe::App for MonopressApp {
 
         let mut restart_for_update = false;
         let is_ru = self.config.lang == crate::i18n::Lang::Ru;
-        update_modal_overlay(ctx, &self.updater, "monopress", is_ru, || {
+        update_modal_overlay(ctx, &self.updater, "mono.press", is_ru, || {
             restart_for_update = true;
         });
         if restart_for_update {
@@ -2215,6 +2255,7 @@ fn render_inline_trimmer(
     item: &mut QueueItem,
     lang: crate::i18n::Lang,
 ) {
+    let th = active_tokens(ctx);
     let total = item.total_duration();
     if total < MIN_TRIM_DURATION_SEC {
         return;
@@ -2235,7 +2276,7 @@ fn render_inline_trimmer(
     ui.painter().hline(
         ui.available_rect_before_wrap().x_range(),
         ui.cursor().top(),
-        Stroke::new(1.0_f32, Color32::from_rgb(27, 27, 34)),
+        Stroke::new(1.0_f32, th.border),
     );
     ui.add_space(6.0);
 
@@ -2249,9 +2290,9 @@ fn render_inline_trimmer(
 
     painter.rect(
         rect,
-        Rounding::same(6.0),
-        Color32::from_rgb(10, 10, 13),
-        Stroke::new(1.0_f32, Color32::from_rgb(39, 39, 46)),
+        Rounding::same(th.radius_card),
+        th.bg,
+        Stroke::new(1.0_f32, th.border_strong),
     );
 
     let inner = rect.shrink(1.0);
@@ -2260,18 +2301,18 @@ fn render_inline_trimmer(
             tex.id(),
             inner,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 255),
         );
     } else {
         // Subtle 6-tile placeholder while FFmpeg extracts frames (~180ms)
         let tile_w = inner.width() / 6.0;
         for i in 0..6 {
             let x = inner.left() + i as f32 * tile_w;
-            let shade = 16 + ((i as u8 * 3) % 8);
+            let fill = if i % 2 == 0 { th.surface } else { th.elevated };
             painter.rect_filled(
                 Rect::from_min_size(Pos2::new(x + 0.5, inner.top()), Vec2::new(tile_w - 1.0, inner.height())),
                 Rounding::ZERO,
-                Color32::from_rgb(shade, shade, shade + 3),
+                fill,
             );
         }
     }
@@ -2319,10 +2360,10 @@ fn render_inline_trimmer(
         ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
 
-    // Paint dimmed masks outside [start, end], white selection frame, and handles
+    // Paint dimmed masks outside [start, end], accent selection frame, and handles
     let x_l = inner.left() + (start / total) as f32 * inner.width();
     let x_r = inner.left() + (end / total) as f32 * inner.width();
-    let dim = Color32::from_black_alpha(180);
+    let dim = Color32::from_rgba_unmultiplied(th.bg.r(), th.bg.g(), th.bg.b(), 185);
 
     if x_l > inner.left() {
         painter.rect_filled(
@@ -2342,34 +2383,27 @@ fn render_inline_trimmer(
     // Top & bottom selection border
     painter.line_segment(
         [Pos2::new(x_l, inner.top() + 1.0), Pos2::new(x_r, inner.top() + 1.0)],
-        Stroke::new(2.0_f32, TEXT_PRIMARY),
+        Stroke::new(2.0_f32, th.accent),
     );
     painter.line_segment(
         [Pos2::new(x_l, inner.bottom() - 1.0), Pos2::new(x_r, inner.bottom() - 1.0)],
-        Stroke::new(2.0_f32, TEXT_PRIMARY),
+        Stroke::new(2.0_f32, th.accent),
     );
 
     // Left & right handles
     let hw = 8.0;
-    for (hx, is_left) in [(x_l, true), (x_r, false)] {
-        let hrect = if is_left {
-            Rect::from_min_max(
-                Pos2::new((hx - hw * 0.5).max(rect.left()), rect.top()),
-                Pos2::new((hx + hw * 0.5).min(rect.right()), rect.bottom()),
-            )
-        } else {
-            Rect::from_min_max(
-                Pos2::new((hx - hw * 0.5).max(rect.left()), rect.top()),
-                Pos2::new((hx + hw * 0.5).min(rect.right()), rect.bottom()),
-            )
-        };
-        painter.rect_filled(hrect, Rounding::same(3.0), TEXT_PRIMARY);
+    for hx in [x_l, x_r] {
+        let hrect = Rect::from_min_max(
+            Pos2::new((hx - hw * 0.5).max(rect.left()), rect.top()),
+            Pos2::new((hx + hw * 0.5).min(rect.right()), rect.bottom()),
+        );
+        painter.rect_filled(hrect, Rounding::same(3.0), th.accent);
         painter.line_segment(
             [
                 Pos2::new(hrect.center().x, hrect.center().y - 6.0),
                 Pos2::new(hrect.center().x, hrect.center().y + 6.0),
             ],
-            Stroke::new(1.4_f32, BG_CANVAS),
+            Stroke::new(1.4_f32, th.accent_fg),
         );
     }
 
@@ -2423,7 +2457,7 @@ fn render_inline_trimmer(
         ui.label(
             RichText::new("–")
                 .font(FontId::new(10.5, FontFamily::Monospace))
-                .color(TEXT_MUTED),
+                .color(th.muted),
         );
 
         let end_edit = egui::TextEdit::singleline(&mut item.trim_end_text)
@@ -2464,7 +2498,7 @@ fn render_inline_trimmer(
                 format_timecode(eff, show_h)
             ))
             .font(FontId::new(10.5, FontFamily::Monospace))
-            .color(TEXT_SECONDARY),
+            .color(th.muted),
         );
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2485,7 +2519,7 @@ fn render_inline_trimmer(
             &mut item.edits.stream_copy,
             RichText::new(lang.stream_copy_lbl())
                 .font(FontId::new(10.5, FontFamily::Proportional))
-                .color(TEXT_MUTED),
+                .color(th.muted),
         )
         .on_hover_text(lang.pick(
             "Мгновенная обрезка (-c copy) без сжатия и потери качества (точность по ключевым кадрам)",
@@ -2528,7 +2562,7 @@ fn wheel_time_step(ctx: &egui::Context) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Minimalist Monochrome Glass UI helpers (Design 2C + ghost vector icons)
+// Neutral Studio UI helpers (Design 2C + ghost vector icons)
 // ---------------------------------------------------------------------------
 
 fn preset_card(
@@ -2538,32 +2572,38 @@ fn preset_card(
     active: bool,
     tooltip: &str,
 ) -> bool {
+    let th = active_tokens(ui.ctx());
     let desired = Vec2::new(ui.available_width(), 48.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let hovered = resp.hovered();
 
     let fill = if active {
-        Color32::from_rgb(23, 23, 29)
+        th.elevated
     } else if hovered {
-        Color32::from_rgb(21, 21, 27)
+        th.surface
     } else {
-        Color32::from_rgb(15, 15, 19)
+        th.bg
     };
     let stroke = if active {
-        Color32::from_rgb(228, 228, 231)
+        th.accent
     } else if hovered {
-        Color32::from_rgb(50, 50, 60)
+        th.border_strong
     } else {
-        Color32::from_rgb(30, 30, 36)
+        th.border
     };
 
     let p = ui.painter();
-    p.rect(rect, Rounding::same(9.0), fill, Stroke::new(1.0_f32, stroke));
+    p.rect(
+        rect,
+        Rounding::same(th.radius_card),
+        fill,
+        Stroke::new(1.0_f32, stroke),
+    );
     if active {
         p.circle_filled(
             Pos2::new(rect.right() - 10.0, rect.top() + 13.0),
             2.5,
-            TEXT_PRIMARY,
+            th.accent,
         );
     }
     p.text(
@@ -2571,18 +2611,14 @@ fn preset_card(
         Align2::LEFT_TOP,
         title,
         FontId::new(12.0, FontFamily::Proportional),
-        if active {
-            TEXT_PRIMARY
-        } else {
-            Color32::from_rgb(228, 228, 231)
-        },
+        if active || hovered { th.text } else { th.text.gamma_multiply(0.88) },
     );
     p.text(
         Pos2::new(rect.left() + 10.0, rect.bottom() - 9.0),
         Align2::LEFT_BOTTOM,
         subtitle,
         FontId::new(10.0, FontFamily::Monospace),
-        if active { TEXT_SECONDARY } else { TEXT_MUTED },
+        th.muted,
     );
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2597,37 +2633,31 @@ fn gpu_pill_button(
     enabled: bool,
     tooltip: &str,
 ) -> bool {
+    let th = active_tokens(ui.ctx());
     let desired = Vec2::new(90.0, 36.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(desired, sense);
     let hovered = enabled && resp.hovered();
 
-    let fill = if hovered {
-        Color32::from_rgb(28, 28, 35)
-    } else {
-        Color32::from_rgb(20, 20, 25)
-    };
-    let stroke = if hovered {
-        Color32::from_rgb(63, 63, 74)
-    } else {
-        Color32::from_rgb(39, 39, 47)
-    };
+    let fill = if hovered { th.elevated } else { th.bg };
+    let stroke = if hovered { th.border_strong } else { th.border };
 
     let p = ui.painter();
-    p.rect(rect, Rounding::same(8.0), fill, Stroke::new(1.0_f32, stroke));
+    p.rect(
+        rect,
+        Rounding::same(th.radius_control),
+        fill,
+        Stroke::new(1.0_f32, stroke),
+    );
 
-    let dot_col = if active {
-        TEXT_PRIMARY
-    } else {
-        Color32::from_rgb(82, 82, 91)
-    };
+    let dot_col = if active { th.ok } else { th.muted };
     p.circle_filled(Pos2::new(rect.left() + 16.0, rect.center().y), 3.0, dot_col);
     p.text(
         Pos2::new(rect.left() + 26.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::new(11.0, FontFamily::Monospace),
-        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        if active { th.text } else { th.muted },
     );
 
     let r = if enabled {
@@ -2646,6 +2676,7 @@ fn ghost_text_btn(
     enabled: bool,
     tooltip: &str,
 ) -> bool {
+    let th = active_tokens(ui.ctx());
     let w = if text.len() > 2 { 30.0 } else { 24.0 };
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), sense);
@@ -2653,17 +2684,22 @@ fn ghost_text_btn(
 
     let p = ui.painter();
     if active {
-        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(34, 34, 42));
+        p.rect(
+            rect,
+            Rounding::same(th.radius_control),
+            th.elevated,
+            Stroke::new(1.0_f32, th.border),
+        );
     } else if hovered {
-        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
+        p.rect_filled(rect, Rounding::same(th.radius_control), th.elevated);
     }
 
     let col = if !enabled {
-        Color32::from_rgb(56, 56, 64)
+        th.muted.gamma_multiply(0.45)
     } else if active || hovered {
-        TEXT_PRIMARY
+        th.text
     } else {
-        TEXT_MUTED
+        th.muted
     };
     p.text(
         rect.center(),
@@ -2682,21 +2718,27 @@ fn ghost_text_btn(
 }
 
 fn scissors_icon_btn(ui: &mut egui::Ui, active: bool, enabled: bool, tooltip: &str) -> bool {
+    let th = active_tokens(ui.ctx());
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), sense);
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
     if active {
-        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(34, 34, 42));
+        p.rect(
+            rect,
+            Rounding::same(th.radius_control),
+            th.elevated,
+            Stroke::new(1.0_f32, th.border),
+        );
     } else if hovered {
-        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
+        p.rect_filled(rect, Rounding::same(th.radius_control), th.elevated);
     }
     let col = if !enabled {
-        Color32::from_rgb(56, 56, 64)
+        th.muted.gamma_multiply(0.45)
     } else if active || hovered {
-        TEXT_PRIMARY
+        th.text
     } else {
-        TEXT_MUTED
+        th.muted
     };
     let c = rect.center();
     let st = Stroke::new(1.3_f32, col);
@@ -2727,21 +2769,27 @@ fn speaker_icon_btn(
     enabled: bool,
     tooltip: &str,
 ) -> bool {
+    let th = active_tokens(ui.ctx());
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), sense);
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
     if accent_active {
-        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(34, 34, 42));
+        p.rect(
+            rect,
+            Rounding::same(th.radius_control),
+            th.elevated,
+            Stroke::new(1.0_f32, th.border),
+        );
     } else if hovered {
-        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
+        p.rect_filled(rect, Rounding::same(th.radius_control), th.elevated);
     }
     let col = if !enabled {
-        Color32::from_rgb(56, 56, 64)
+        th.muted.gamma_multiply(0.45)
     } else if accent_active || hovered {
-        TEXT_PRIMARY
+        th.text
     } else {
-        TEXT_MUTED
+        th.muted
     };
     let c = rect.center();
     let st = Stroke::new(1.3_f32, col);
@@ -2784,13 +2832,14 @@ fn speaker_icon_btn(
 }
 
 fn copy_file_icon_btn(ui: &mut egui::Ui, tooltip: &str) -> bool {
+    let th = active_tokens(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     let hovered = resp.hovered();
     let p = ui.painter();
     if hovered {
-        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
+        p.rect_filled(rect, Rounding::same(th.radius_control), th.elevated);
     }
-    let col = if hovered { TEXT_PRIMARY } else { TEXT_MUTED };
+    let col = if hovered { th.text } else { th.muted };
     let st = Stroke::new(1.25_f32, col);
     let c = rect.center();
     // Back sheet
@@ -2804,11 +2853,7 @@ fn copy_file_icon_btn(ui: &mut egui::Ui, tooltip: &str) -> bool {
     p.rect_filled(
         front,
         Rounding::same(1.5),
-        if hovered {
-            Color32::from_rgb(28, 28, 34)
-        } else {
-            BG_CARD
-        },
+        if hovered { th.elevated } else { th.surface },
     );
     p.rect_stroke(front, Rounding::same(1.5), st);
 
@@ -2818,16 +2863,13 @@ fn copy_file_icon_btn(ui: &mut egui::Ui, tooltip: &str) -> bool {
 }
 
 fn subtle_link_btn(ui: &mut egui::Ui, text: &str) -> bool {
+    let th = active_tokens(ui.ctx());
     let font = FontId::new(10.5, FontFamily::Monospace);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(4.0, 2.0), Sense::click());
-    let col = if resp.hovered() {
-        TEXT_PRIMARY
-    } else {
-        TEXT_MUTED
-    };
+    let col = if resp.hovered() { th.text } else { th.muted };
     ui.painter()
         .galley(rect.min + Vec2::new(2.0, 1.0), galley, col);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2835,60 +2877,65 @@ fn subtle_link_btn(ui: &mut egui::Ui, text: &str) -> bool {
 }
 
 fn setting_label(ui: &mut egui::Ui, text: &str) {
+    let th = active_tokens(ui.ctx());
     ui.add_sized(
         [62.0, 18.0],
         egui::Label::new(
             RichText::new(text)
                 .font(FontId::new(11.0, FontFamily::Proportional))
-                .color(TEXT_MUTED),
+                .color(th.muted),
         ),
     );
 }
 
 fn pill_toggle(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
         RichText::new(label)
             .font(FontId::new(10.5, FontFamily::Monospace))
-            .color(if active { BG_CANVAS } else { TEXT_SECONDARY }),
+            .color(if active { th.accent_fg } else { th.muted }),
     )
-    .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
+    .fill(if active { th.accent } else { th.surface })
     .stroke(Stroke::new(
         1.0_f32,
-        if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+        if active { th.accent } else { th.border },
     ))
-    .rounding(Rounding::same(5.0))
+    .rounding(Rounding::same(th.radius_kbd))
     .min_size(Vec2::new(0.0, 22.0));
     ui.add(btn).clicked()
 }
 
 fn pill_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
         RichText::new(label)
             .font(FontId::new(10.5, FontFamily::Monospace))
-            .color(TEXT_SECONDARY),
+            .color(th.text),
     )
-    .fill(BG_SURFACE)
-    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-    .rounding(Rounding::same(5.0))
+    .fill(th.surface)
+    .stroke(Stroke::new(1.0_f32, th.border))
+    .rounding(Rounding::same(th.radius_kbd))
     .min_size(Vec2::new(0.0, 22.0));
     ui.add(btn).clicked()
 }
 
 fn gear_icon_button(ui: &mut egui::Ui, active: bool, tooltip: &str) -> bool {
+    let th = active_tokens(ui.ctx());
     let size = Vec2::splat(24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
     let p = ui.painter();
     if active {
-        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(34, 34, 42));
+        p.rect(
+            rect,
+            Rounding::same(th.radius_control),
+            th.elevated,
+            Stroke::new(1.0_f32, th.border),
+        );
     } else if hovered {
-        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
+        p.rect_filled(rect, Rounding::same(th.radius_control), th.elevated);
     }
-    let fg = if active || hovered {
-        TEXT_PRIMARY
-    } else {
-        TEXT_MUTED
-    };
+    let fg = if active || hovered { th.text } else { th.muted };
 
     let c = rect.center();
     let r_inner = 3.0_f32;

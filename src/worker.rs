@@ -567,6 +567,13 @@ fn run_ffmpeg_step(
         }
     };
 
+    // Bind FFmpeg to a KILL_ON_JOB_CLOSE Job Object so an unexpected monopress crash
+    // or Task Manager kill can never leave orphaned ffmpeg.exe encoders running.
+    let _child_job = mono_core::win::ChildProcessJob::new();
+    if let Some(ref job) = _child_job {
+        job.assign_pid(child.id());
+    }
+
     ctrl.active_pid.store(child.id(), Ordering::SeqCst);
     if ctrl.cancel_batch.load(Ordering::SeqCst)
         || ctrl.cancel_item_id.load(Ordering::SeqCst) == job_id

@@ -27,9 +27,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 
 pub use mono_core::win::{
-    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_window_visible, park_hwnd_offscreen,
-    position_hwnd_on_cursor_monitor, should_hide_child_tray, show_hwnd_on_cursor_monitor,
-    spawn_hidden_poll_guard, to_wide, wake_hidden_hwnd,
+    apply_dwm_style_for_theme, get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible,
+    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, should_hide_child_tray,
+    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, to_wide, wake_hidden_hwnd,
 };
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;

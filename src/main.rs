@@ -64,7 +64,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("monopress")
+            .with_title("mono.press")
             .with_icon(app_icon)
             .with_inner_size([460.0, 620.0])
             .with_min_inner_size([420.0, 520.0])
@@ -75,7 +75,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "monopress",
+        "mono.press",
         options,
         Box::new(move |cc| {
             Ok(Box::new(MonopressApp::new(

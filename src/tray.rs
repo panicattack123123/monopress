@@ -6,7 +6,9 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::i18n::Lang;
-use crate::win::{get_foreground_hwnd, hide_hwnd, is_window_visible, wake_hidden_hwnd};
+use crate::win::{
+    get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible, wake_hidden_hwnd,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -31,7 +33,7 @@ impl AppTray {
         lang: Lang,
     ) -> Result<Self, String> {
         let menu = Menu::new();
-        let item_open = MenuItem::new(lang.pick("Открыть monopress", "Open monopress"), true, None);
+        let item_open = MenuItem::new(lang.pick("Открыть mono.press", "Open mono.press"), true, None);
         let item_folder = MenuItem::new(lang.pick("Папка настроек", "Settings folder"), true, None);
         let item_quit = MenuItem::new(lang.pick("Выход", "Quit"), true, None);
 
@@ -45,11 +47,15 @@ impl AppTray {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
-        let rgba = include_bytes!("../assets/icon_32.rgba").to_vec();
-        let icon = Icon::from_rgba(rgba, 32, 32).map_err(|e| e.to_string())?;
+        let icon = if get_system_dpi() <= 108 {
+            Icon::from_rgba(include_bytes!("../assets/icon_16.rgba").to_vec(), 16, 16)
+        } else {
+            Icon::from_rgba(include_bytes!("../assets/icon_32.rgba").to_vec(), 32, 32)
+        }
+        .map_err(|e| e.to_string())?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip(lang.pick("monopress — сжатие видео", "monopress — video compressor"))
+            .with_tooltip(lang.pick("mono.press — сжатие видео", "mono.press — video compressor"))
             .with_icon(icon)
             .build()
             .map_err(|e| e.to_string())?;
@@ -116,12 +122,12 @@ impl AppTray {
 
     pub fn set_lang(&self, lang: Lang) {
         self.item_open
-            .set_text(lang.pick("Открыть monopress", "Open monopress"));
+            .set_text(lang.pick("Открыть mono.press", "Open mono.press"));
         self.item_folder
             .set_text(lang.pick("Папка настроек", "Settings folder"));
         self.item_quit.set_text(lang.pick("Выход", "Quit"));
         let _ = self.tray.set_tooltip(Some(
-            lang.pick("monopress — сжатие видео", "monopress — video compressor"),
+            lang.pick("mono.press — сжатие видео", "mono.press — video compressor"),
         ));
     }
 
