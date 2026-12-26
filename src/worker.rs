@@ -176,17 +176,38 @@ pub struct WorkerHandle {
     pub control: WorkerControl,
 }
 
+#[derive(Clone)]
+struct UiNotifier {
+    ctx: egui::Context,
+    visible: Arc<AtomicBool>,
+    hwnd: isize,
+}
+
+impl UiNotifier {
+    /// Prevents `eframe` `ControlFlow::Poll` 100% CPU core spin when `hwnd` is hidden:
+    /// only calls `ctx.request_repaint()` while visible; uses a single `WM_PAINT` wake
+    /// only for state transitions (batch advance/completion) while hidden.
+    fn notify(&self, wake_if_hidden: bool) {
+        if self.visible.load(Ordering::Relaxed) {
+            self.ctx.request_repaint();
+        } else if wake_if_hidden {
+            crate::win::wake_hidden_hwnd(self.hwnd);
+        }
+    }
+}
+
 impl WorkerHandle {
-    pub fn spawn(ctx: egui::Context) -> Self {
+    pub fn spawn(ctx: egui::Context, visible: Arc<AtomicBool>, hwnd: isize) -> Self {
         let (probe_tx, probe_rx) = mpsc::channel::<ProbeCmd>();
         let (encode_tx, encode_rx) = mpsc::channel::<EncodeCmd>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
         let control = WorkerControl::new();
+        let notifier = UiNotifier { ctx, visible, hwnd };
 
         // Thread 1: Tool discovery, GPU 1-frame probing, and file metadata probing
         {
             let ev_tx = event_tx.clone();
-            let ctx_p = ctx.clone();
+            let ui_p = notifier.clone();
             std::thread::spawn(move || {
                 let mut cached_tools = ToolPaths::default();
                 while let Ok(cmd) = probe_rx.recv() {
@@ -204,7 +225,7 @@ impl WorkerHandle {
                             };
                             cached_tools = tools.clone();
                             let _ = ev_tx.send(WorkerEvent::ToolsReady { tools, encoders });
-                            ctx_p.request_repaint();
+                            ui_p.notify(false);
                         }
                         ProbeCmd::ProbeFile { id, path } => {
                             match probe_media(&cached_tools, &path) {
@@ -215,7 +236,7 @@ impl WorkerHandle {
                                     let _ = ev_tx.send(WorkerEvent::ProbeError { id, error });
                                 }
                             }
-                            ctx_p.request_repaint();
+                            ui_p.notify(false);
                         }
                         ProbeCmd::GenerateFilmstrip {
                             id,
@@ -225,7 +246,7 @@ impl WorkerHandle {
                             if let Some(ref ff) = cached_tools.ffmpeg {
                                 if let Ok(data) = generate_filmstrip(ff, &path, duration_sec) {
                                     let _ = ev_tx.send(WorkerEvent::FilmstripReady { id, data });
-                                    ctx_p.request_repaint();
+                                    ui_p.notify(false);
                                 }
                             }
                         }
@@ -238,7 +259,7 @@ impl WorkerHandle {
         // so queued items below remain live-editable while active item encodes)
         {
             let ev_tx = event_tx;
-            let ctx_e = ctx;
+            let ui_e = notifier;
             let ctrl = control.clone();
             std::thread::spawn(move || {
                 while let Ok(cmd) = encode_rx.recv() {
@@ -249,12 +270,12 @@ impl WorkerHandle {
                             ctrl.cancel_item_id.store(0, Ordering::SeqCst);
                             ctrl.encoding_active.store(true, Ordering::SeqCst);
 
-                            let _ = run_encode_job(&ffmpeg_path, &job, &ctrl, &ev_tx, &ctx_e);
+                            let _ = run_encode_job(&ffmpeg_path, &job, &ctrl, &ev_tx, &ui_e);
 
                             ctrl.active_job_id.store(0, Ordering::SeqCst);
                             ctrl.active_pid.store(0, Ordering::SeqCst);
                             ctrl.encoding_active.store(false, Ordering::SeqCst);
-                            ctx_e.request_repaint();
+                            ui_e.notify(true);
                         }
                     }
                 }
@@ -283,7 +304,7 @@ fn execute_plan_passes(
     plan: &EncodePlan,
     ctrl: &WorkerControl,
     ev_tx: &Sender<WorkerEvent>,
-    ctx: &egui::Context,
+    ui: &UiNotifier,
     combined_log: &mut String,
 ) -> Result<u64, JobOutcome> {
     if let Ok(mut g) = ctrl.active_pass_prefix.lock() {
@@ -300,7 +321,7 @@ fn execute_plan_passes(
             Some((1, 2)),
             ctrl,
             ev_tx,
-            ctx,
+            ui,
         );
         combined_log.push_str(&format!("=== PASS 1/2 ===\n{}\n", res.stderr_log));
         if res.cancelled_batch || res.cancelled_item {
@@ -309,7 +330,7 @@ fn execute_plan_passes(
                 id: job_id,
                 batch: res.cancelled_batch,
             });
-            ctx.request_repaint();
+            ui.notify(true);
             return Err(if res.cancelled_batch {
                 JobOutcome::CancelledBatch
             } else {
@@ -324,7 +345,7 @@ fn execute_plan_passes(
                 summary,
                 log: combined_log.clone(),
             });
-            ctx.request_repaint();
+            ui.notify(true);
             return Err(JobOutcome::Error);
         }
     }
@@ -343,7 +364,7 @@ fn execute_plan_passes(
         pass_tag,
         ctrl,
         ev_tx,
-        ctx,
+        ui,
     );
     if plan.is_two_pass {
         combined_log.push_str(&format!("=== PASS 2/2 ===\n{}", res.stderr_log));
@@ -365,7 +386,7 @@ fn execute_plan_passes(
             id: job_id,
             batch: res.cancelled_batch,
         });
-        ctx.request_repaint();
+        ui.notify(true);
         return Err(if res.cancelled_batch {
             JobOutcome::CancelledBatch
         } else {
@@ -381,7 +402,7 @@ fn execute_plan_passes(
             summary,
             log: combined_log.clone(),
         });
-        ctx.request_repaint();
+        ui.notify(true);
         return Err(JobOutcome::Error);
     }
 
@@ -395,7 +416,7 @@ fn execute_plan_passes(
             summary: "FFmpeg produced an empty output file".to_string(),
             log: combined_log.clone(),
         });
-        ctx.request_repaint();
+        ui.notify(true);
         return Err(JobOutcome::Error);
     }
 
@@ -407,7 +428,7 @@ fn run_encode_job(
     job: &EncodeJob,
     ctrl: &WorkerControl,
     ev_tx: &Sender<WorkerEvent>,
-    ctx: &egui::Context,
+    ui: &UiNotifier,
 ) -> JobOutcome {
     ctrl.active_job_id.store(job.id, Ordering::SeqCst);
 
@@ -423,7 +444,7 @@ fn run_encode_job(
         id: job.id,
         output_path: job.plan.output_path.clone(),
     });
-    ctx.request_repaint();
+    ui.notify(false);
 
     let mut combined_log = String::new();
     let mut out_size = match execute_plan_passes(
@@ -432,7 +453,7 @@ fn run_encode_job(
         &job.plan,
         ctrl,
         ev_tx,
-        ctx,
+        ui,
         &mut combined_log,
     ) {
         Ok(sz) => sz,
@@ -460,7 +481,7 @@ fn run_encode_job(
                     eta_sec: None,
                     pass: None,
                 });
-                ctx.request_repaint();
+                ui.notify(false);
 
                 let mut dummy_reserved = HashSet::new();
                 let retry_plan = build_encode_plan(
@@ -480,7 +501,7 @@ fn run_encode_job(
                     &retry_plan,
                     ctrl,
                     ev_tx,
-                    ctx,
+                    ui,
                     &mut combined_log,
                 ) {
                     Ok(retry_sz) => out_size = retry_sz,
@@ -499,7 +520,7 @@ fn run_encode_job(
         out_size,
         log: combined_log,
     });
-    ctx.request_repaint();
+    ui.notify(true);
     JobOutcome::Done
 }
 
@@ -545,7 +566,7 @@ fn run_ffmpeg_step(
     pass: Option<(u8, u8)>,
     ctrl: &WorkerControl,
     ev_tx: &Sender<WorkerEvent>,
-    ctx: &egui::Context,
+    ui: &UiNotifier,
 ) -> StepResult {
     let mut child = match Command::new(ffmpeg)
         .args(args)
@@ -691,7 +712,7 @@ fn run_ffmpeg_step(
                                         eta_sec,
                                         pass,
                                     });
-                                    ctx.request_repaint();
+                                    ui.notify(false);
                                 }
                             }
                             _ => {}

@@ -30,11 +30,11 @@ use crate::probe::{
 use crate::tray::{AppTray, TrayAction};
 use crate::win::{
     apply_dwm_style_for_theme, collect_video_files, copy_file_to_clipboard, drain_ipc_paths,
-    hide_hwnd,
-    is_autostart_enabled, is_context_menu_enabled, is_window_visible, open_folder,
-    open_in_explorer, park_hwnd_offscreen, pick_folder, pick_video_files,
-    position_hwnd_on_cursor_monitor, set_autostart, set_context_menu, should_hide_child_tray,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
+    hide_hwnd, hide_window_and_restore_focus, is_autostart_enabled, is_context_menu_enabled,
+    is_window_visible, open_folder, open_in_explorer, park_hwnd_offscreen, pick_folder,
+    pick_video_files, position_hwnd_on_cursor_monitor, set_autostart, set_context_menu,
+    should_hide_child_tray, show_window_fullscreen_aware, wake_hidden_hwnd, MonitorTarget,
+    RevealOptions, SingleInstanceGuard, WindowAnchor,
 };
 use crate::worker::{
     EncodeCmd, EncodeJob, OvershootRetrySpec, ProbeCmd, WorkerEvent, WorkerHandle,
@@ -162,7 +162,10 @@ pub struct MonopressApp {
     hide_after_first_frame: bool,
     was_visible: bool,
     pending_reveal: bool,
+    reveal_queued_this_frame: bool,
     repaint_burst: u8,
+    prev_fg_hwnd: isize,
+    temp_topmost: bool,
     force_quit: bool,
     manual_update_state: u8,
     last_tray_check: Instant,
@@ -198,7 +201,7 @@ impl MonopressApp {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let check_updates_flag = Arc::new(AtomicBool::new(config.check_updates));
 
-        let worker = WorkerHandle::spawn(cc.egui_ctx.clone());
+        let worker = WorkerHandle::spawn(cc.egui_ctx.clone(), visible_flag.clone(), hwnd);
         let _ = worker.probe_tx.send(ProbeCmd::DetectAll {
             custom_ffmpeg_dir: config.custom_ffmpeg_dir.clone(),
         });
@@ -235,31 +238,17 @@ impl MonopressApp {
             let vis = visible_flag.clone();
             let ctx_i = cc.egui_ctx.clone();
             std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    if g.wait_show_requested(200) {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        vis.store(true, Ordering::Relaxed);
-                        let _ = inst_tx.send(InstanceSignal::WakeAndDrainIpc);
-                        wake_hidden_hwnd(hwnd);
-                        ctx_i.request_repaint();
+                while g.wait_show_until_stopped() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
                     }
+                    vis.store(true, Ordering::Relaxed);
+                    let _ = inst_tx.send(InstanceSignal::WakeAndDrainIpc);
+                    wake_hidden_hwnd(hwnd);
+                    ctx_i.request_repaint();
                 }
             });
         }
-
-        spawn_hidden_poll_guard(
-            hwnd,
-            {
-                let v = visible_flag.clone();
-                move || v.load(Ordering::Relaxed)
-            },
-            {
-                let s = stop_flag.clone();
-                move || s.load(Ordering::Relaxed)
-            },
-        );
 
         let custom_val_text = format_custom_mode_val(&config);
         let autostart_cached = is_autostart_enabled();
@@ -308,7 +297,10 @@ impl MonopressApp {
             hide_after_first_frame: start_minimized,
             was_visible: !start_minimized,
             pending_reveal: false,
+            reveal_queued_this_frame: false,
             repaint_burst: 2,
+            prev_fg_hwnd: 0,
+            temp_topmost: false,
             force_quit: false,
             manual_update_state: 0,
             last_tray_check: Instant::now(),
@@ -496,32 +488,55 @@ impl MonopressApp {
         }
     }
 
+    fn reveal_now(&mut self, ctx: &egui::Context) {
+        self.theme.sync_now(ctx, self.hwnd);
+        let out = show_window_fullscreen_aware(
+            self.hwnd,
+            RevealOptions {
+                width_logical: 460.0,
+                height_logical: 620.0,
+                anchor: WindowAnchor::Center,
+                monitor: MonitorTarget::Cursor,
+                always_topmost: false,
+                toolwindow: false,
+            },
+        );
+        if out.prev_fg_hwnd != 0 {
+            self.prev_fg_hwnd = out.prev_fg_hwnd;
+        }
+        self.temp_topmost = out.topmost_applied;
+        apply_dwm_style_for_theme(
+            self.hwnd,
+            self.theme.tokens.is_dark,
+            self.theme.tokens.border_colorref(),
+        );
+        self.dwm_applied = true;
+    }
+
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
         self.visible_flag.store(show, Ordering::Relaxed);
         if show {
             self.theme.sync_now(ctx, self.hwnd);
-            if !self.was_visible {
+            if !self.was_visible || !is_window_visible(self.hwnd) {
                 self.was_visible = true;
                 self.pending_reveal = true;
+                self.reveal_queued_this_frame = true;
                 self.dwm_applied = false;
                 wake_hidden_hwnd(self.hwnd);
                 ctx.request_repaint();
             } else {
-                show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style_for_theme(
-                    self.hwnd,
-                    self.theme.tokens.is_dark,
-                    self.theme.tokens.border_colorref(),
-                );
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 2;
                 ctx.request_repaint();
             }
         } else {
             self.was_visible = false;
             self.pending_reveal = false;
+            self.reveal_queued_this_frame = false;
             self.repaint_burst = 0;
-            hide_hwnd(self.hwnd);
+            let prev = std::mem::take(&mut self.prev_fg_hwnd);
+            let drop_tm = std::mem::take(&mut self.temp_topmost);
+            hide_window_and_restore_focus(self.hwnd, prev, drop_tm);
         }
     }
 
@@ -567,14 +582,7 @@ impl MonopressApp {
                         self.was_visible = false;
                         self.set_visible(ctx, true);
                     } else if self.startup_stage >= 2 {
-                        self.theme.sync_now(ctx, self.hwnd);
-                        show_hwnd_on_cursor_monitor(self.hwnd, false);
-                        apply_dwm_style_for_theme(
-                            self.hwnd,
-                            self.theme.tokens.is_dark,
-                            self.theme.tokens.border_colorref(),
-                        );
-                        self.dwm_applied = true;
+                        self.reveal_now(ctx);
                         self.repaint_burst = 2;
                     }
                 }
@@ -589,6 +597,10 @@ impl MonopressApp {
         };
         for action in actions {
             match action {
+                TrayAction::ToggleWindow => {
+                    let currently_open = self.was_visible && is_window_visible(self.hwnd);
+                    self.set_visible(ctx, !currently_open);
+                }
                 TrayAction::ShowWindow => {
                     self.set_visible(ctx, true);
                 }
@@ -2089,6 +2101,7 @@ impl eframe::App for MonopressApp {
             }
         }
 
+        let queued_now = std::mem::take(&mut self.reveal_queued_this_frame);
         let mut is_vis = self.visible_flag.load(Ordering::Relaxed);
 
         if self.startup_stage >= 2 {
@@ -2097,20 +2110,11 @@ impl eframe::App for MonopressApp {
                 self.pending_reveal = true;
                 self.dwm_applied = false;
             } else if !is_vis && self.was_visible {
-                self.was_visible = false;
+                self.set_visible(ctx, false);
+            } else if self.pending_reveal && is_vis && !queued_now {
+                // Deferred strictly to Frame N+1 so a fresh frame is painted before showing the HWND.
                 self.pending_reveal = false;
-                self.repaint_burst = 0;
-                hide_hwnd(self.hwnd);
-            } else if self.pending_reveal && is_vis {
-                self.pending_reveal = false;
-                self.theme.sync_now(ctx, self.hwnd);
-                show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style_for_theme(
-                    self.hwnd,
-                    self.theme.tokens.is_dark,
-                    self.theme.tokens.border_colorref(),
-                );
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 3;
             }
         }
@@ -2118,27 +2122,23 @@ impl eframe::App for MonopressApp {
         let mut force_render_frame = false;
         if self.startup_stage == 0 {
             force_render_frame = true;
+            self.startup_stage = 1;
             if self.hide_after_first_frame {
-                self.startup_stage = 2;
-                self.hide_after_first_frame = false;
                 self.was_visible = false;
                 self.visible_flag.store(false, Ordering::Relaxed);
                 is_vis = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            } else {
-                self.startup_stage = 1;
-                ctx.request_repaint();
             }
+            ctx.request_repaint();
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
-            self.theme.sync_now(ctx, self.hwnd);
-            show_hwnd_on_cursor_monitor(self.hwnd, false);
-            apply_dwm_style_for_theme(
-                self.hwnd,
-                self.theme.tokens.is_dark,
-                self.theme.tokens.border_colorref(),
-            );
-            self.dwm_applied = true;
+            if self.hide_after_first_frame {
+                self.hide_after_first_frame = false;
+                self.was_visible = false;
+                self.visible_flag.store(false, Ordering::Relaxed);
+                hide_hwnd(self.hwnd);
+                return;
+            }
+            self.reveal_now(ctx);
             self.was_visible = true;
             self.repaint_burst = 2;
         }

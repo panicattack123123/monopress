@@ -19,6 +19,7 @@ use win::{stage_ipc_paths, SingleInstanceGuard};
 
 fn main() -> eframe::Result<()> {
     mono_core::updater::cleanup_old_update_files();
+    mono_core::win::enable_per_monitor_dpi();
 
     let mut start_minimized = false;
     let mut cli_paths: Vec<PathBuf> = Vec::new();
@@ -70,6 +71,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([420.0, 520.0])
             .with_decorations(false)
             .with_transparent(false)
+            .with_active(!start_minimized)
             .with_visible(false),
         ..Default::default()
     };
