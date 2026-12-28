@@ -147,6 +147,8 @@ pub struct MonopressApp {
 
     _instance_guard: Arc<SingleInstanceGuard>,
     _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    _tray_sync_watcher: Option<mono_core::win::ChildTraySyncWatcher>,
+    tray_sync_dirty: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
     instance_rx: Receiver<InstanceSignal>,
     tray: Option<AppTray>,
@@ -206,11 +208,22 @@ impl MonopressApp {
             custom_ffmpeg_dir: config.custom_ffmpeg_dir.clone(),
         });
 
-        let tray = if should_hide_child_tray() {
+        let initial_hide_tray = should_hide_child_tray();
+        let tray = if initial_hide_tray {
             None
         } else {
             AppTray::new(cc.egui_ctx.clone(), visible_flag.clone(), hwnd, config.lang).ok()
         };
+        let tray_sync_dirty = Arc::new(AtomicBool::new(false));
+        let _tray_sync_watcher = mono_core::win::ChildTraySyncWatcher::spawn(initial_hide_tray, {
+            let dirty = tray_sync_dirty.clone();
+            let ctx_t = cc.egui_ctx.clone();
+            move |_hide| {
+                dirty.store(true, Ordering::SeqCst);
+                wake_hidden_hwnd(hwnd);
+                ctx_t.request_repaint();
+            }
+        });
 
         let updater = {
             let en = check_updates_flag.clone();
@@ -283,6 +296,8 @@ impl MonopressApp {
             status_toast: None,
             _instance_guard: guard,
             _shutdown_listener,
+            _tray_sync_watcher,
+            tray_sync_dirty,
             shutdown_requested,
             instance_rx,
             tray,
@@ -614,8 +629,9 @@ impl MonopressApp {
             }
         }
 
-        // Sync tray visibility with monohub mutex periodically
-        if self.last_tray_check.elapsed() >= Duration::from_secs(3) {
+        // Sync tray visibility with monohub mutex immediately on watcher signal or periodically
+        let tray_dirty = self.tray_sync_dirty.swap(false, Ordering::AcqRel);
+        if tray_dirty || self.last_tray_check.elapsed() >= Duration::from_secs(3) {
             self.last_tray_check = Instant::now();
             if should_hide_child_tray() {
                 self.tray = None;
