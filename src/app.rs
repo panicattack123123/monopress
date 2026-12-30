@@ -18,8 +18,8 @@ use mono_core::widgets::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::config::{
-    AppConfig, AudioOption, CompressMode, FpsOption, OutputSuffix, ScaleOption, SpeedPreset,
-    VideoCodec,
+    AppConfig, AudioOption, FpsOption, OutputSuffix, ScaleOption, SpeedPreset, MAX_TARGET_MB,
+    MIN_TARGET_MB,
 };
 use crate::encoder::{
     build_encode_plan, estimate_encode, AvailableEncoders, ItemEdits, MIN_TRIM_DURATION_SEC,
@@ -128,7 +128,7 @@ enum InstanceSignal {
 
 pub struct MonopressApp {
     config: AppConfig,
-    custom_val_text: String,
+    target_mb_text: String,
     tools: ToolPaths,
     encoders: AvailableEncoders,
     worker: WorkerHandle,
@@ -263,7 +263,7 @@ impl MonopressApp {
             });
         }
 
-        let custom_val_text = format_custom_mode_val(&config);
+        let target_mb_text = format_mb_input(config.target_mb);
         let autostart_cached = is_autostart_enabled();
         let context_menu_cached = is_context_menu_enabled();
 
@@ -280,7 +280,7 @@ impl MonopressApp {
 
         let mut app = Self {
             config,
-            custom_val_text,
+            target_mb_text,
             tools: ToolPaths::default(),
             encoders: AvailableEncoders::default(),
             worker,
@@ -332,8 +332,8 @@ impl MonopressApp {
         app
     }
 
-    fn sync_custom_val_text(&mut self) {
-        self.custom_val_text = format_custom_mode_val(&self.config);
+    fn sync_target_mb_text(&mut self) {
+        self.target_mb_text = format_mb_input(self.config.target_mb);
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -915,70 +915,12 @@ impl MonopressApp {
         mono_card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 7.0;
 
-            // Mode row (power-user access to TargetSize / CRF / Ratio)
+            // Encoding speed / quality preset (applies to both H.264 GPU and CPU)
             ui.horizontal(|ui| {
-                setting_label(ui, lang.pick("Режим", "Mode"));
-                if pill_toggle(
-                    ui,
-                    lang.pick("Размер", "Size"),
-                    self.config.mode == CompressMode::TargetSize,
-                ) {
-                    self.config.mode = CompressMode::TargetSize;
-                    self.sync_custom_val_text();
-                    dirty = true;
-                }
-                if pill_toggle(ui, "CRF", self.config.mode == CompressMode::Quality) {
-                    self.config.mode = CompressMode::Quality;
-                    self.sync_custom_val_text();
-                    dirty = true;
-                }
-                if pill_toggle(
-                    ui,
-                    lang.pick("Доля %", "Ratio %"),
-                    self.config.mode == CompressMode::Ratio,
-                ) {
-                    self.config.mode = CompressMode::Ratio;
-                    self.sync_custom_val_text();
-                    dirty = true;
-                }
-            });
-
-            if self.config.mode == CompressMode::Quality {
-                ui.horizontal(|ui| {
-                    setting_label(ui, lang.pick("Пресет", "Speed"));
-                    for sp in [SpeedPreset::Fast, SpeedPreset::Balanced, SpeedPreset::Small] {
-                        if pill_toggle(ui, sp.label(lang), self.config.speed == sp) {
-                            self.config.speed = sp;
-                            dirty = true;
-                        }
-                    }
-                });
-            } else if self.config.mode == CompressMode::Ratio {
-                ui.horizontal(|ui| {
-                    setting_label(ui, lang.pick("Доля", "Ratio"));
-                    for pct in [25u32, 50, 75] {
-                        if pill_toggle(ui, &format!("{}%", pct), self.config.ratio_pct == pct) {
-                            self.config.ratio_pct = pct;
-                            self.sync_custom_val_text();
-                            dirty = true;
-                        }
-                    }
-                });
-            }
-
-            // Codec row
-            ui.horizontal(|ui| {
-                setting_label(ui, lang.pick("Кодек", "Codec"));
-                for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
-                    let active = self.config.codec == codec;
-                    let has_gpu = self.encoders.gpu_for(codec).is_some();
-                    let label = if self.config.use_gpu && !has_gpu && self.encoders.probed {
-                        format!("{} (CPU)", codec.label())
-                    } else {
-                        codec.label().to_string()
-                    };
-                    if pill_toggle(ui, &label, active) {
-                        self.config.codec = codec;
+                setting_label(ui, lang.pick("Пресет", "Preset"));
+                for sp in [SpeedPreset::Fast, SpeedPreset::Balanced, SpeedPreset::Small] {
+                    if pill_toggle(ui, sp.label(lang), self.config.speed == sp) {
+                        self.config.speed = sp;
                         dirty = true;
                     }
                 }
@@ -1833,14 +1775,19 @@ impl MonopressApp {
         }
     }
 
-    /// Clean Design 2C bottom panel: 3 uniform preset cards (`Discord`, `Telegram`, `Custom`)
-    /// + single CTA row (`● NVENC` / `○ CPU` + `Compress (N)`).
+    /// Unified Neutral Studio bottom panel: single Target Size (MB · H.264) selector
+    /// with inline numeric stepper + 4 quick size chips, followed by GPU/CPU + Compress CTA.
     fn render_bottom_panel(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
         let th = self.theme.tokens;
         let is_encoding = self.batch_active || self.worker.control.is_encoding();
         let ready_count = self.queue.iter().filter(|i| i.is_ready_to_compress()).count();
         let mut dirty = false;
+
+        const QUICK_MB: [f64; 4] = [10.0, 25.0, 50.0, 100.0];
+        let matches_quick = QUICK_MB
+            .iter()
+            .any(|&v| (self.config.target_mb - v).abs() < 0.01);
 
         egui::TopBottomPanel::bottom("monopress_bottom")
             .frame(
@@ -1852,142 +1799,178 @@ impl MonopressApp {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 9.0;
 
-                let is_ds = self.config.is_discord_preset();
-                let is_tg = self.config.is_telegram_preset();
-                let is_custom = !is_ds && !is_tg;
+                // Row 1: Unified Target Size card (single MB input + quick target chips)
+                Frame::none()
+                    .fill(th.bg)
+                    .stroke(Stroke::new(1.0_f32, th.border))
+                    .rounding(Rounding::same(th.radius_card))
+                    .inner_margin(Margin::symmetric(10.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 8.0;
 
-                // Row 1: 3 uniform preset cards
-                ui.columns(3, |cols| {
-                    // Card 1: Discord (10 MB · H.264)
-                    if preset_card(
-                        &mut cols[0],
-                        "Discord",
-                        "10 MB · H.264",
-                        is_ds,
-                        lang.pick(
-                            "10 MB · H.264 — гарантированное воспроизведение в чате Discord",
-                            "10 MB · H.264 — guaranteed inline playback in Discord",
-                        ),
-                    ) {
-                        self.config.apply_discord_preset();
-                        self.sync_custom_val_text();
-                        dirty = true;
-                    }
-
-                    // Card 2: Telegram (50 MB · H.265)
-                    if preset_card(
-                        &mut cols[1],
-                        "Telegram",
-                        "50 MB · H.265",
-                        is_tg,
-                        lang.pick(
-                            "50 MB · H.265 — чёткие клипы для Telegram (с Mute = GIF)",
-                            "50 MB · H.265 — crisp Telegram clips (with Mute = auto-GIF)",
-                        ),
-                    ) {
-                        self.config.apply_telegram_preset();
-                        self.sync_custom_val_text();
-                        dirty = true;
-                    }
-
-                    // Card 3: Custom (inline editable MB / CRF / %)
-                    let custom_fill = if is_custom { th.elevated } else { th.bg };
-                    let custom_stroke = if is_custom { th.accent } else { th.border };
-                    Frame::none()
-                        .fill(custom_fill)
-                        .stroke(Stroke::new(1.0_f32, custom_stroke))
-                        .rounding(Rounding::same(th.radius_card))
-                        .inner_margin(Margin::symmetric(9.0, 7.0))
-                        .show(&mut cols[2], |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.set_min_height(34.0);
-                            ui.spacing_mut().item_spacing.y = 3.0;
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(lang.pick("Свой", "Custom"))
-                                        .font(FontId::new(12.0, FontFamily::Proportional))
-                                        .color(if is_custom { th.text } else { th.muted })
-                                        .strong(),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let toggle_lbl = match self.config.mode {
-                                        CompressMode::TargetSize => "MB ⇄",
-                                        CompressMode::Quality => "CRF ⇄",
-                                        CompressMode::Ratio => "% ⇄",
-                                    };
-                                    if subtle_link_btn(ui, toggle_lbl) {
-                                        self.config.mode = match self.config.mode {
-                                            CompressMode::TargetSize => CompressMode::Quality,
-                                            CompressMode::Quality => CompressMode::TargetSize,
-                                            CompressMode::Ratio => CompressMode::TargetSize,
-                                        };
-                                        self.sync_custom_val_text();
-                                        dirty = true;
-                                    }
-                                });
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let edit = egui::TextEdit::singleline(&mut self.custom_val_text)
+                        // Header: "Целевой размер · H.264" on left, [−] [10] MB [+] on right
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(lang.pick("Целевой размер", "Target size"))
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(th.text)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new("· H.264")
                                     .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .desired_width(44.0)
-                                    .margin(Vec2::new(5.0, 2.0));
-                                let resp = ui.add(edit);
+                                    .color(th.muted),
+                            );
 
-                                if resp.changed() {
-                                    let clean = self.custom_val_text.replace(',', ".");
-                                    match self.config.mode {
-                                        CompressMode::TargetSize => {
-                                            if let Ok(v) = clean.trim().parse::<f64>() {
-                                                if v.is_finite() && (0.5..=100_000.0).contains(&v) {
-                                                    self.config.target_mb = v;
-                                                    dirty = true;
-                                                }
-                                            }
-                                        }
-                                        CompressMode::Quality => {
-                                            if let Ok(v) = clean.trim().parse::<u32>() {
-                                                if (18..=34).contains(&v) {
-                                                    self.config.crf = v;
-                                                    dirty = true;
-                                                }
-                                            }
-                                        }
-                                        CompressMode::Ratio => {
-                                            if let Ok(v) = clean.trim().parse::<u32>() {
-                                                if [25, 50, 75].contains(&v) {
-                                                    self.config.ratio_pct = v;
-                                                    dirty = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if resp.lost_focus() {
-                                    self.sync_custom_val_text();
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let shift_held = ctx.input(|i| i.modifiers.shift);
+
+                                if size_stepper_btn(
+                                    ui,
+                                    "+",
+                                    self.config.target_mb < MAX_TARGET_MB,
+                                    lang.pick(
+                                        "Увеличить целевой размер (Shift — точнее)",
+                                        "Increase target size (Shift for fine step)",
+                                    ),
+                                ) {
+                                    self.config.target_mb =
+                                        step_target_mb(self.config.target_mb, 1, shift_held);
+                                    self.sync_target_mb_text();
+                                    dirty = true;
                                 }
 
-                                let unit = match self.config.mode {
-                                    CompressMode::TargetSize => "MB",
-                                    CompressMode::Quality => "CRF",
-                                    CompressMode::Ratio => "%",
-                                };
                                 ui.label(
-                                    RichText::new(unit)
+                                    RichText::new("MB")
                                         .font(FontId::new(10.5, FontFamily::Monospace))
                                         .color(th.muted),
                                 );
+
+                                let edit_resp = ui
+                                    .scope(|ui| {
+                                        if !matches_quick {
+                                            ui.visuals_mut().widgets.inactive.bg_stroke =
+                                                Stroke::new(1.0_f32, th.accent);
+                                        }
+                                        let edit = egui::TextEdit::singleline(&mut self.target_mb_text)
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .horizontal_align(Align::Center)
+                                            .desired_width(50.0)
+                                            .margin(Vec2::new(5.0, 3.0));
+                                        ui.add(edit)
+                                    })
+                                    .inner
+                                    .on_hover_text(lang.pick(
+                                        "Введите целевой вес в МБ (можно крутить колёсико мыши)",
+                                        "Enter target size in MB (mouse wheel adjusts value)",
+                                    ));
+
+                                if edit_resp.hovered() {
+                                    let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                                    if scroll_y.abs() >= 0.5 {
+                                        let dir = if scroll_y > 0.0 { 1 } else { -1 };
+                                        self.config.target_mb = step_target_mb(
+                                            self.config.target_mb,
+                                            dir,
+                                            shift_held,
+                                        );
+                                        self.sync_target_mb_text();
+                                        dirty = true;
+                                    }
+                                }
+
+                                if edit_resp.changed() {
+                                    let clean = self.target_mb_text.replace(',', ".");
+                                    if let Ok(v) = clean.trim().parse::<f64>() {
+                                        if v.is_finite()
+                                            && (MIN_TARGET_MB..=MAX_TARGET_MB).contains(&v)
+                                        {
+                                            self.config.target_mb = v;
+                                            dirty = true;
+                                        }
+                                    }
+                                }
+                                if edit_resp.lost_focus() {
+                                    self.sync_target_mb_text();
+                                }
+
+                                if size_stepper_btn(
+                                    ui,
+                                    "−",
+                                    self.config.target_mb > MIN_TARGET_MB,
+                                    lang.pick(
+                                        "Уменьшить целевой размер (Shift — точнее)",
+                                        "Decrease target size (Shift for fine step)",
+                                    ),
+                                ) {
+                                    self.config.target_mb =
+                                        step_target_mb(self.config.target_mb, -1, shift_held);
+                                    self.sync_target_mb_text();
+                                    dirty = true;
+                                }
                             });
                         });
-                });
+
+                        // 4 uniform quick-select target size chips
+                        let presets: [(f64, &str, &str, &str); 4] = [
+                            (
+                                10.0,
+                                "10 MB",
+                                "Discord",
+                                lang.pick(
+                                    "10 MB · H.264 — гарантированное воспроизведение в чате Discord",
+                                    "10 MB · H.264 — guaranteed inline playback in Discord",
+                                ),
+                            ),
+                            (
+                                25.0,
+                                "25 MB",
+                                lang.pick("Средний", "Medium"),
+                                lang.pick(
+                                    "25 MB · H.264 — почта (Gmail) и короткие клипы",
+                                    "25 MB · H.264 — email (Gmail) and medium clips",
+                                ),
+                            ),
+                            (
+                                50.0,
+                                "50 MB",
+                                "Telegram",
+                                lang.pick(
+                                    "50 MB · H.264 — чёткие клипы для Telegram (с Mute = GIF)",
+                                    "50 MB · H.264 — crisp Telegram clips (with Mute = auto-GIF)",
+                                ),
+                            ),
+                            (
+                                100.0,
+                                "100 MB",
+                                lang.pick("Большой", "Large"),
+                                lang.pick(
+                                    "100 MB · H.264 — длинные ролики с высоким битрейтом",
+                                    "100 MB · H.264 — long or high-bitrate clips",
+                                ),
+                            ),
+                        ];
+
+                        ui.columns(4, |cols| {
+                            for (idx, (mb, title, caption, tip)) in presets.iter().enumerate() {
+                                let active = (self.config.target_mb - mb).abs() < 0.01;
+                                if size_preset_chip(&mut cols[idx], title, caption, active, tip) {
+                                    self.config.target_mb = *mb;
+                                    self.sync_target_mb_text();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    });
 
                 // Row 2: Compact GPU/CPU pill + primary Compress / Cancel CTA
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    let has_gpu = self.encoders.has_any_gpu();
+                    let has_gpu = self.encoders.has_gpu();
                     let gpu_active = self.config.use_gpu && has_gpu;
                     let engine_label = if gpu_active {
                         self.encoders.best_gpu_tag().unwrap_or("GPU")
@@ -1996,11 +1979,11 @@ impl MonopressApp {
                     };
                     let gpu_tip = if !has_gpu && self.encoders.probed {
                         lang.pick(
-                            "Аппаратные GPU-энкодеры не обнаружены",
-                            "No hardware GPU encoder detected",
+                            "Аппаратный H.264 GPU-энкодер не обнаружен",
+                            "No hardware H.264 GPU encoder detected",
                         )
                     } else {
-                        lang.pick("Переключить GPU / CPU", "Toggle GPU / CPU encoding")
+                        lang.pick("Переключить GPU / CPU (H.264)", "Toggle GPU / CPU (H.264)")
                     };
                     if gpu_pill_button(
                         ui,
@@ -2581,24 +2564,24 @@ fn wheel_time_step(ctx: &egui::Context) -> f64 {
 // Neutral Studio UI helpers (Design 2C + ghost vector icons)
 // ---------------------------------------------------------------------------
 
-fn preset_card(
+fn size_preset_chip(
     ui: &mut egui::Ui,
     title: &str,
-    subtitle: &str,
+    caption: &str,
     active: bool,
     tooltip: &str,
 ) -> bool {
     let th = active_tokens(ui.ctx());
-    let desired = Vec2::new(ui.available_width(), 48.0);
+    let desired = Vec2::new(ui.available_width(), 40.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let hovered = resp.hovered();
 
     let fill = if active {
         th.elevated
     } else if hovered {
-        th.surface
+        th.elevated.gamma_multiply(0.85)
     } else {
-        th.bg
+        th.surface
     };
     let stroke = if active {
         th.accent
@@ -2611,35 +2594,117 @@ fn preset_card(
     let p = ui.painter();
     p.rect(
         rect,
-        Rounding::same(th.radius_card),
+        Rounding::same(th.radius_control),
         fill,
         Stroke::new(1.0_f32, stroke),
     );
     if active {
         p.circle_filled(
-            Pos2::new(rect.right() - 10.0, rect.top() + 13.0),
-            2.5,
+            Pos2::new(rect.right() - 8.0, rect.top() + 9.0),
+            2.2,
             th.accent,
         );
     }
     p.text(
-        Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
+        Pos2::new(rect.left() + 9.0, rect.top() + 6.5),
         Align2::LEFT_TOP,
         title,
-        FontId::new(12.0, FontFamily::Proportional),
-        if active || hovered { th.text } else { th.text.gamma_multiply(0.88) },
+        FontId::new(11.5, FontFamily::Monospace),
+        if active || hovered {
+            th.text
+        } else {
+            th.text.gamma_multiply(0.90)
+        },
     );
     p.text(
-        Pos2::new(rect.left() + 10.0, rect.bottom() - 9.0),
+        Pos2::new(rect.left() + 9.0, rect.bottom() - 6.5),
         Align2::LEFT_BOTTOM,
-        subtitle,
-        FontId::new(10.0, FontFamily::Monospace),
+        caption,
+        FontId::new(9.5, FontFamily::Proportional),
         th.muted,
     );
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip)
         .clicked()
+}
+
+fn size_stepper_btn(ui: &mut egui::Ui, text: &str, enabled: bool, tooltip: &str) -> bool {
+    let th = active_tokens(ui.ctx());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), sense);
+    let hovered = enabled && resp.hovered();
+
+    let fill = if hovered { th.elevated } else { th.surface };
+    let stroke = if hovered { th.border_strong } else { th.border };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        Rounding::same(th.radius_control),
+        fill,
+        Stroke::new(1.0_f32, stroke),
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(12.0, FontFamily::Monospace),
+        if !enabled {
+            th.muted.gamma_multiply(0.4)
+        } else if hovered {
+            th.text
+        } else {
+            th.muted
+        },
+    );
+
+    let r = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    r.on_hover_text(tooltip).clicked() && enabled
+}
+
+fn step_target_mb(current: f64, dir: i32, fine: bool) -> f64 {
+    let next = if fine {
+        let step = if current < 10.0 || (dir < 0 && current <= 10.0) {
+            0.5
+        } else {
+            1.0
+        };
+        current + step * (dir as f64)
+    } else if dir > 0 {
+        if current < 1.0 {
+            1.0
+        } else {
+            let step = if current < 10.0 {
+                1.0
+            } else if current < 50.0 {
+                5.0
+            } else if current < 200.0 {
+                10.0
+            } else {
+                50.0
+            };
+            ((current / step).floor() + 1.0) * step
+        }
+    } else {
+        let step = if current <= 1.0 {
+            0.5
+        } else if current <= 10.0 {
+            1.0
+        } else if current <= 50.0 {
+            5.0
+        } else if current <= 200.0 {
+            10.0
+        } else {
+            50.0
+        };
+        ((current / step).ceil() - 1.0) * step
+    };
+    let rounded = (next * 10.0).round() / 10.0;
+    rounded.clamp(MIN_TARGET_MB, MAX_TARGET_MB)
 }
 
 fn gpu_pill_button(
@@ -2976,14 +3041,6 @@ fn gear_icon_button(ui: &mut egui::Ui, active: bool, tooltip: &str) -> bool {
         .clicked()
 }
 
-fn format_custom_mode_val(cfg: &AppConfig) -> String {
-    match cfg.mode {
-        CompressMode::TargetSize => format_mb_input(cfg.target_mb),
-        CompressMode::Quality => cfg.crf.to_string(),
-        CompressMode::Ratio => cfg.ratio_pct.to_string(),
-    }
-}
-
 fn paint_compress_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let w = rect.width();
@@ -3167,4 +3224,24 @@ fn truncate_middle(s: &str, max: usize) -> String {
     let head: String = chars[..keep].iter().collect();
     let tail: String = chars[chars.len() - keep..].iter().collect();
     format!("{}…{}", head, tail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_target_mb_follows_clean_grid_and_clamps() {
+        assert!((step_target_mb(10.0, 1, false) - 15.0).abs() < 1e-6);
+        assert!((step_target_mb(10.0, -1, false) - 9.0).abs() < 1e-6);
+        assert!((step_target_mb(1.0, -1, false) - 0.5).abs() < 1e-6);
+        assert!((step_target_mb(0.5, -1, false) - 0.5).abs() < 1e-6);
+        assert!((step_target_mb(0.5, 1, false) - 1.0).abs() < 1e-6);
+        assert!((step_target_mb(12.3, 1, false) - 15.0).abs() < 1e-6);
+        assert!((step_target_mb(12.3, -1, false) - 10.0).abs() < 1e-6);
+        assert!((step_target_mb(50.0, 1, false) - 60.0).abs() < 1e-6);
+        assert!((step_target_mb(50.0, -1, false) - 45.0).abs() < 1e-6);
+        assert!((step_target_mb(10.0, 1, true) - 11.0).abs() < 1e-6);
+        assert!((step_target_mb(10.0, -1, true) - 9.5).abs() < 1e-6);
+    }
 }

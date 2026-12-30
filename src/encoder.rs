@@ -3,7 +3,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::{AppConfig, AudioOption, CompressMode, FpsOption, ScaleOption, SpeedPreset, VideoCodec};
+use crate::config::{AppConfig, AudioOption, FpsOption, ScaleOption, SpeedPreset};
 use crate::probe::MediaInfo;
 use crate::win::CREATE_NO_WINDOW;
 
@@ -27,59 +27,31 @@ impl GpuVendor {
 #[derive(Debug, Clone, Default)]
 pub struct AvailableEncoders {
     pub h264_gpu: Option<GpuVendor>,
-    pub h265_gpu: Option<GpuVendor>,
-    pub av1_gpu: Option<GpuVendor>,
     pub h264_cpu: bool,
-    pub h265_cpu: bool,
-    pub av1_cpu: bool,
-    pub av1_cpu_name: String,
     pub probed: bool,
 }
 
 impl AvailableEncoders {
-    pub fn has_any_gpu(&self) -> bool {
-        self.h264_gpu.is_some() || self.h265_gpu.is_some() || self.av1_gpu.is_some()
-    }
-
-    pub fn gpu_for(&self, codec: VideoCodec) -> Option<GpuVendor> {
-        match codec {
-            VideoCodec::H264 => self.h264_gpu,
-            VideoCodec::H265 => self.h265_gpu,
-            VideoCodec::Av1 => self.av1_gpu,
-        }
+    pub fn has_gpu(&self) -> bool {
+        self.h264_gpu.is_some()
     }
 
     pub fn best_gpu_tag(&self) -> Option<&'static str> {
-        self.h265_gpu
-            .or(self.h264_gpu)
-            .or(self.av1_gpu)
-            .map(GpuVendor::tag)
+        self.h264_gpu.map(GpuVendor::tag)
     }
 
-    pub fn resolve(&self, codec: VideoCodec, prefer_gpu: bool) -> ResolvedEncoder {
+    pub fn resolve(&self, prefer_gpu: bool) -> ResolvedEncoder {
         if prefer_gpu {
-            if let Some(vendor) = self.gpu_for(codec) {
-                let name = gpu_encoder_name(codec, vendor);
+            if let Some(vendor) = self.h264_gpu {
                 return ResolvedEncoder {
-                    ffmpeg_name: name.to_string(),
+                    ffmpeg_name: h264_gpu_encoder_name(vendor).to_string(),
                     gpu_vendor: Some(vendor),
                 };
             }
         }
 
-        let name = match codec {
-            VideoCodec::H264 => "libx264".to_string(),
-            VideoCodec::H265 => "libx265".to_string(),
-            VideoCodec::Av1 => {
-                if !self.av1_cpu_name.is_empty() {
-                    self.av1_cpu_name.clone()
-                } else {
-                    "libsvtav1".to_string()
-                }
-            }
-        };
         ResolvedEncoder {
-            ffmpeg_name: name,
+            ffmpeg_name: "libx264".to_string(),
             gpu_vendor: None,
         }
     }
@@ -91,31 +63,21 @@ pub struct ResolvedEncoder {
     pub gpu_vendor: Option<GpuVendor>,
 }
 
-fn gpu_encoder_name(codec: VideoCodec, vendor: GpuVendor) -> &'static str {
-    match (codec, vendor) {
-        (VideoCodec::H264, GpuVendor::Nvenc) => "h264_nvenc",
-        (VideoCodec::H264, GpuVendor::Qsv) => "h264_qsv",
-        (VideoCodec::H264, GpuVendor::Amf) => "h264_amf",
-        (VideoCodec::H265, GpuVendor::Nvenc) => "hevc_nvenc",
-        (VideoCodec::H265, GpuVendor::Qsv) => "hevc_qsv",
-        (VideoCodec::H265, GpuVendor::Amf) => "hevc_amf",
-        (VideoCodec::Av1, GpuVendor::Nvenc) => "av1_nvenc",
-        (VideoCodec::Av1, GpuVendor::Qsv) => "av1_qsv",
-        (VideoCodec::Av1, GpuVendor::Amf) => "av1_amf",
+fn h264_gpu_encoder_name(vendor: GpuVendor) -> &'static str {
+    match vendor {
+        GpuVendor::Nvenc => "h264_nvenc",
+        GpuVendor::Qsv => "h264_qsv",
+        GpuVendor::Amf => "h264_amf",
     }
 }
 
-/// Detects compiled FFmpeg encoders and performs a fast 1-frame hardware sanity probe
-/// for each GPU candidate so unsupported hardware codecs (e.g. AV1 NVENC on Ampere)
-/// are never offered as available GPU encoders.
+/// Detects compiled FFmpeg H.264 encoders and performs a fast 1-frame hardware sanity probe
+/// for each GPU candidate so unsupported GPU encoders are never selected.
 pub fn detect_encoders(ffmpeg: &Path) -> AvailableEncoders {
     let mut avail = AvailableEncoders {
+        h264_gpu: None,
         h264_cpu: true,
-        h265_cpu: true,
-        av1_cpu: false,
-        av1_cpu_name: "libsvtav1".to_string(),
         probed: true,
-        ..Default::default()
     };
 
     let Ok(out) = Command::new(ffmpeg)
@@ -137,29 +99,12 @@ pub fn detect_encoders(ffmpeg: &Path) -> AvailableEncoders {
     };
 
     avail.h264_cpu = has_enc("libx264");
-    avail.h265_cpu = has_enc("libx265");
-    if has_enc("libsvtav1") {
-        avail.av1_cpu = true;
-        avail.av1_cpu_name = "libsvtav1".to_string();
-    } else if has_enc("libaom-av1") {
-        avail.av1_cpu = true;
-        avail.av1_cpu_name = "libaom-av1".to_string();
-    }
 
-    let vendors = [GpuVendor::Nvenc, GpuVendor::Qsv, GpuVendor::Amf];
-    for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
-        let mut chosen = None;
-        for vendor in vendors {
-            let name = gpu_encoder_name(codec, vendor);
-            if has_enc(name) && probe_gpu_encoder_1frame(ffmpeg, name) {
-                chosen = Some(vendor);
-                break;
-            }
-        }
-        match codec {
-            VideoCodec::H264 => avail.h264_gpu = chosen,
-            VideoCodec::H265 => avail.h265_gpu = chosen,
-            VideoCodec::Av1 => avail.av1_gpu = chosen,
+    for vendor in [GpuVendor::Nvenc, GpuVendor::Qsv, GpuVendor::Amf] {
+        let name = h264_gpu_encoder_name(vendor);
+        if has_enc(name) && probe_gpu_encoder_1frame(ffmpeg, name) {
+            avail.h264_gpu = Some(vendor);
+            break;
         }
     }
 
@@ -287,95 +232,72 @@ pub fn estimate_encode(
         };
     }
 
-    let resolved = encoders.resolve(cfg.codec, cfg.use_gpu);
-    let is_cpu_2pass = resolved.gpu_vendor.is_none()
-        && cfg.two_pass
-        && matches!(cfg.mode, CompressMode::TargetSize | CompressMode::Ratio)
-        && matches!(cfg.codec, VideoCodec::H264 | VideoCodec::H265);
+    let resolved = encoders.resolve(cfg.use_gpu);
+    let is_cpu_2pass = resolved.gpu_vendor.is_none() && cfg.two_pass;
 
-    match cfg.mode {
-        CompressMode::Quality => EstimateSummary {
-            estimated_bytes: None,
-            target_video_bps: None,
-            effective_audio_bps: initial_audio_bps,
-            effective_duration: eff_dur,
-            audio_auto_lowered: false,
-            already_smaller_than_target: false,
-            too_long_for_target: false,
-            auto_max_height: None,
-            auto_max_fps: None,
-            auto_downscale_tag: None,
-        },
-        CompressMode::TargetSize | CompressMode::Ratio => {
-            let target_bytes = match cfg.mode {
-                CompressMode::TargetSize => cfg.target_mb * 1024.0 * 1024.0,
-                CompressMode::Ratio => effective_orig_bytes * (cfg.ratio_pct as f64 / 100.0),
-                CompressMode::Quality => unreachable!(),
-            };
+    let target_bytes = cfg.target_mb * 1024.0 * 1024.0;
 
-            // 0.96 for precise CPU 2-pass; 0.95 for GPU VBR/multipass (0.88-0.93 on ultra-short <6s clips
-            // where the initial I-frame + MP4 moov atom take a larger percentage of the target budget)
-            let safety = if is_cpu_2pass {
-                if dur < 6.0 { 0.93 } else { 0.96 }
-            } else if dur < 2.5 {
-                0.84
-            } else if dur < 6.0 {
-                0.88
-            } else {
-                0.95
-            };
-            let total_bps = (target_bytes * 8.0 * safety) / dur;
+    // 0.96 for precise CPU 2-pass; 0.95 for GPU VBR/multipass (0.84-0.88 on ultra-short <6s clips
+    // where the initial I-frame + MP4 moov atom take a larger percentage of the target budget)
+    let safety = if is_cpu_2pass {
+        if dur < 6.0 { 0.93 } else { 0.96 }
+    } else if dur < 2.5 {
+        0.84
+    } else if dur < 6.0 {
+        0.88
+    } else {
+        0.95
+    };
+    let total_bps = (target_bytes * 8.0 * safety) / dur;
 
-            let mut audio_bps = initial_audio_bps;
-            let mut audio_auto_lowered = false;
-            if audio_bps > 0 && cfg.audio != AudioOption::Copy && total_bps * 0.35 < audio_bps as f64 {
-                audio_bps = 64_000;
-                audio_auto_lowered = true;
-                if total_bps * 0.45 < audio_bps as f64 {
-                    audio_bps = 48_000;
-                }
-            }
-
-            let raw_video_bps = total_bps - audio_bps as f64;
-            let too_long_for_target = raw_video_bps < 120_000.0;
-            let mut video_bps = raw_video_bps.max(100_000.0) as u64;
-
-            let already_smaller = media.size_bytes > 0 && effective_orig_bytes <= target_bytes;
-            if already_smaller && media.video_bitrate > 0 {
-                video_bps = video_bps.min(media.video_bitrate);
-            }
-
-            // Smart auto-downscale prevents blocky 1080p60 soup when Target Size forces very low bitrate
-            let (auto_max_height, auto_max_fps, auto_downscale_tag) = if cfg.auto_downscale
-                && cfg.scale == ScaleOption::Keep
-                && cfg.fps == FpsOption::Keep
-            {
-                if video_bps < 550_000 && media.height > 480 {
-                    (Some(480), Some(30.0), Some("AUTO 480p30"))
-                } else if video_bps < 1_200_000 && media.height > 720 {
-                    (Some(720), Some(30.0), Some("AUTO 720p30"))
-                } else {
-                    (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
-
-            let est_bytes = (((video_bps + audio_bps) as f64) * dur / 8.0 / safety) as u64;
-
-            EstimateSummary {
-                estimated_bytes: Some(est_bytes),
-                target_video_bps: Some(video_bps),
-                effective_audio_bps: audio_bps,
-                effective_duration: eff_dur,
-                audio_auto_lowered,
-                already_smaller_than_target: already_smaller,
-                too_long_for_target,
-                auto_max_height,
-                auto_max_fps,
-                auto_downscale_tag,
-            }
+    let mut audio_bps = initial_audio_bps;
+    let mut audio_auto_lowered = false;
+    if audio_bps > 0 && cfg.audio != AudioOption::Copy && total_bps * 0.35 < audio_bps as f64 {
+        audio_bps = 64_000;
+        audio_auto_lowered = true;
+        if total_bps * 0.45 < audio_bps as f64 {
+            audio_bps = 48_000;
         }
+    }
+
+    let raw_video_bps = total_bps - audio_bps as f64;
+    let too_long_for_target = raw_video_bps < 120_000.0;
+    let mut video_bps = raw_video_bps.max(100_000.0) as u64;
+
+    let already_smaller = media.size_bytes > 0 && effective_orig_bytes <= target_bytes;
+    if already_smaller && media.video_bitrate > 0 {
+        video_bps = video_bps.min(media.video_bitrate);
+    }
+
+    // Smart auto-downscale prevents blocky 1080p60 soup when Target Size forces very low bitrate
+    let (auto_max_height, auto_max_fps, auto_downscale_tag) = if cfg.auto_downscale
+        && cfg.scale == ScaleOption::Keep
+        && cfg.fps == FpsOption::Keep
+    {
+        if video_bps < 550_000 && media.height > 480 {
+            (Some(480), Some(30.0), Some("AUTO 480p30"))
+        } else if video_bps < 1_200_000 && media.height > 720 {
+            (Some(720), Some(30.0), Some("AUTO 720p30"))
+        } else {
+            (None, None, None)
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let est_bytes = (((video_bps + audio_bps) as f64) * dur / 8.0 / safety) as u64;
+
+    EstimateSummary {
+        estimated_bytes: Some(est_bytes),
+        target_video_bps: Some(video_bps),
+        effective_audio_bps: audio_bps,
+        effective_duration: eff_dur,
+        audio_auto_lowered,
+        already_smaller_than_target: already_smaller,
+        too_long_for_target,
+        auto_max_height,
+        auto_max_fps,
+        auto_downscale_tag,
     }
 }
 
@@ -445,7 +367,7 @@ pub fn build_encode_plan(
     fixed_output_path: Option<PathBuf>,
     reserved_outputs: &mut HashSet<String>,
 ) -> EncodePlan {
-    let resolved = encoders.resolve(cfg.codec, cfg.use_gpu);
+    let resolved = encoders.resolve(cfg.use_gpu);
     let est = estimate_encode(media, cfg, encoders, edits);
     let (ss_opt, t_opt, eff_dur) = edits.effective_range(media.duration_sec);
     let output_path = fixed_output_path
@@ -453,7 +375,7 @@ pub fn build_encode_plan(
 
     let effective_mute = edits.mute || cfg.audio == AudioOption::Mute || !media.has_audio;
     let effective_vbps = override_video_bps.or(est.target_video_bps);
-    let target_bytes_limit = if cfg.mode == CompressMode::TargetSize && !edits.stream_copy {
+    let target_bytes_limit = if !edits.stream_copy {
         Some((cfg.target_mb * 1024.0 * 1024.0).round() as u64)
     } else {
         None
@@ -508,11 +430,7 @@ pub fn build_encode_plan(
         };
     }
 
-    let is_size_mode = matches!(cfg.mode, CompressMode::TargetSize | CompressMode::Ratio);
-    let is_cpu_2pass = is_size_mode
-        && cfg.two_pass
-        && resolved.gpu_vendor.is_none()
-        && matches!(cfg.codec, VideoCodec::H264 | VideoCodec::H265);
+    let is_cpu_2pass = cfg.two_pass && resolved.gpu_vendor.is_none();
 
     let vf = build_video_filter(media, cfg, &est);
     let pass_log_prefix = if is_cpu_2pass {
@@ -524,6 +442,9 @@ pub fn build_encode_plan(
         None
     };
 
+    let vbps = effective_vbps.unwrap_or(1_000_000);
+    let kbps = (vbps / 1000).max(100);
+
     let build_video_args = |pass_num: Option<u8>| -> Vec<String> {
         let mut args: Vec<String> = Vec::new();
         args.extend(["-c:v".into(), resolved.ffmpeg_name.clone()]);
@@ -531,10 +452,6 @@ pub fn build_encode_plan(
 
         if let Some(ref f) = vf {
             args.extend(["-vf".into(), f.clone()]);
-        }
-
-        if cfg.codec == VideoCodec::H265 {
-            args.extend(["-tag:v".into(), "hvc1".into()]);
         }
 
         match resolved.gpu_vendor {
@@ -545,34 +462,22 @@ pub fn build_encode_plan(
                     SpeedPreset::Small => "p7",
                 };
                 args.extend(["-preset".into(), preset.into()]);
-                if let Some(vbps) = effective_vbps {
-                    let kbps = (vbps / 1000).max(100);
-                    // Tight VBV buffer & maxrate prevent NVENC from overshooting Target Size
-                    // (especially on short Discord/Telegram clips where a large buffer can burst +20%)
-                    let max_kbps = if eff_dur < 8.0 {
-                        kbps
-                    } else {
-                        (kbps * 105 / 100).max(kbps + 25)
-                    };
-                    let buf_factor = (eff_dur * 0.15).clamp(0.25, 0.85);
-                    let buf_kbps = ((kbps as f64 * buf_factor) as u64).max(150);
-                    args.extend(["-rc".into(), "vbr".into()]);
-                    if cfg.two_pass {
-                        args.extend(["-multipass".into(), "fullres".into()]);
-                    }
-                    args.extend(["-b:v".into(), format!("{}k", kbps)]);
-                    args.extend(["-maxrate".into(), format!("{}k", max_kbps)]);
-                    args.extend(["-bufsize".into(), format!("{}k", buf_kbps)]);
+                // Tight VBV buffer & maxrate prevent NVENC from overshooting Target Size
+                // (especially on short clips where a large buffer can burst +20%)
+                let max_kbps = if eff_dur < 8.0 {
+                    kbps
                 } else {
-                    args.extend([
-                        "-rc".into(),
-                        "vbr".into(),
-                        "-cq".into(),
-                        cfg.crf.to_string(),
-                        "-b:v".into(),
-                        "0".into(),
-                    ]);
+                    (kbps * 105 / 100).max(kbps + 25)
+                };
+                let buf_factor = (eff_dur * 0.15).clamp(0.25, 0.85);
+                let buf_kbps = ((kbps as f64 * buf_factor) as u64).max(150);
+                args.extend(["-rc".into(), "vbr".into()]);
+                if cfg.two_pass {
+                    args.extend(["-multipass".into(), "fullres".into()]);
                 }
+                args.extend(["-b:v".into(), format!("{}k", kbps)]);
+                args.extend(["-maxrate".into(), format!("{}k", max_kbps)]);
+                args.extend(["-bufsize".into(), format!("{}k", buf_kbps)]);
             }
             Some(GpuVendor::Qsv) => {
                 let preset = match cfg.speed {
@@ -581,17 +486,12 @@ pub fn build_encode_plan(
                     SpeedPreset::Small => "slow",
                 };
                 args.extend(["-preset".into(), preset.into()]);
-                if let Some(vbps) = effective_vbps {
-                    let kbps = (vbps / 1000).max(100);
-                    args.extend([
-                        "-b:v".into(),
-                        format!("{}k", kbps),
-                        "-maxrate".into(),
-                        format!("{}k", (kbps * 120 / 100).max(kbps + 100)),
-                    ]);
-                } else {
-                    args.extend(["-global_quality".into(), cfg.crf.to_string()]);
-                }
+                args.extend([
+                    "-b:v".into(),
+                    format!("{}k", kbps),
+                    "-maxrate".into(),
+                    format!("{}k", (kbps * 120 / 100).max(kbps + 100)),
+                ]);
             }
             Some(GpuVendor::Amf) => {
                 let quality = match cfg.speed {
@@ -600,90 +500,40 @@ pub fn build_encode_plan(
                     SpeedPreset::Small => "quality",
                 };
                 args.extend(["-quality".into(), quality.into()]);
-                if let Some(vbps) = effective_vbps {
-                    let kbps = (vbps / 1000).max(100);
-                    args.extend([
-                        "-rc".into(),
-                        "vbr_peak".into(),
-                        "-b:v".into(),
-                        format!("{}k", kbps),
-                        "-maxrate".into(),
-                        format!("{}k", (kbps * 120 / 100).max(kbps + 100)),
-                    ]);
-                } else {
-                    args.extend([
-                        "-rc".into(),
-                        "cqp".into(),
-                        "-qp_i".into(),
-                        cfg.crf.to_string(),
-                        "-qp_p".into(),
-                        cfg.crf.to_string(),
-                    ]);
-                }
+                args.extend([
+                    "-rc".into(),
+                    "vbr_peak".into(),
+                    "-b:v".into(),
+                    format!("{}k", kbps),
+                    "-maxrate".into(),
+                    format!("{}k", (kbps * 120 / 100).max(kbps + 100)),
+                ]);
             }
             None => {
-                // CPU encoders: libx264 / libx265 / libsvtav1 / libaom-av1
-                match cfg.codec {
-                    VideoCodec::H264 | VideoCodec::H265 => {
-                        let preset = match cfg.speed {
-                            SpeedPreset::Fast => "fast",
-                            SpeedPreset::Balanced => "medium",
-                            SpeedPreset::Small => "slow",
-                        };
-                        args.extend(["-preset".into(), preset.into()]);
-                        if let Some(vbps) = effective_vbps {
-                            let kbps = (vbps / 1000).max(100);
-                            args.extend(["-b:v".into(), format!("{}k", kbps)]);
-                            if let Some(p) = pass_num {
-                                if let Some(ref prefix) = pass_log_prefix {
-                                    if cfg.codec == VideoCodec::H265 {
-                                        let stats = format!("{}.log", prefix.display());
-                                        args.extend([
-                                            "-x265-stats".into(),
-                                            stats,
-                                            "-x265-params".into(),
-                                            format!("pass={}:log-level=error", p),
-                                        ]);
-                                    } else {
-                                        args.extend([
-                                            "-pass".into(),
-                                            p.to_string(),
-                                            "-passlogfile".into(),
-                                            prefix.to_string_lossy().into_owned(),
-                                        ]);
-                                    }
-                                }
-                            } else {
-                                args.extend([
-                                    "-maxrate".into(),
-                                    format!("{}k", (kbps * 120 / 100).max(kbps + 100)),
-                                    "-bufsize".into(),
-                                    format!("{}k", (kbps * 2).max(400)),
-                                ]);
-                            }
-                        } else {
-                            args.extend(["-crf".into(), cfg.crf.to_string()]);
-                        }
+                // CPU H.264 encoder (libx264)
+                let preset = match cfg.speed {
+                    SpeedPreset::Fast => "fast",
+                    SpeedPreset::Balanced => "medium",
+                    SpeedPreset::Small => "slow",
+                };
+                args.extend(["-preset".into(), preset.into()]);
+                args.extend(["-b:v".into(), format!("{}k", kbps)]);
+                if let Some(p) = pass_num {
+                    if let Some(ref prefix) = pass_log_prefix {
+                        args.extend([
+                            "-pass".into(),
+                            p.to_string(),
+                            "-passlogfile".into(),
+                            prefix.to_string_lossy().into_owned(),
+                        ]);
                     }
-                    VideoCodec::Av1 => {
-                        if resolved.ffmpeg_name == "libsvtav1" {
-                            let preset = match cfg.speed {
-                                SpeedPreset::Fast => "8",
-                                SpeedPreset::Balanced => "6",
-                                SpeedPreset::Small => "4",
-                            };
-                            args.extend(["-preset".into(), preset.into()]);
-                        }
-                        if let Some(vbps) = effective_vbps {
-                            let kbps = (vbps / 1000).max(100);
-                            args.extend(["-b:v".into(), format!("{}k", kbps)]);
-                        } else {
-                            args.extend(["-crf".into(), cfg.crf.to_string()]);
-                            if resolved.ffmpeg_name == "libaom-av1" {
-                                args.extend(["-b:v".into(), "0".into()]);
-                            }
-                        }
-                    }
+                } else {
+                    args.extend([
+                        "-maxrate".into(),
+                        format!("{}k", (kbps * 120 / 100).max(kbps + 100)),
+                        "-bufsize".into(),
+                        format!("{}k", (kbps * 2).max(400)),
+                    ]);
                 }
             }
         }
@@ -837,13 +687,12 @@ mod tests {
     fn target_size_10mb_calculates_safe_bitrate() {
         let media = sample_media();
         let mut cfg = AppConfig::default();
-        cfg.mode = CompressMode::TargetSize;
         cfg.target_mb = 10.0;
         cfg.audio = AudioOption::Aac128k;
         cfg.use_gpu = true;
 
         let mut enc = AvailableEncoders::default();
-        enc.h265_gpu = Some(GpuVendor::Nvenc);
+        enc.h264_gpu = Some(GpuVendor::Nvenc);
 
         let est = estimate_encode(&media, &cfg, &enc, &ItemEdits::default());
         let vbps = est.target_video_bps.unwrap();
@@ -858,7 +707,6 @@ mod tests {
         let mut media = sample_media();
         media.duration_sec = 600.0; // 10 minutes into 10 MB
         let mut cfg = AppConfig::default();
-        cfg.mode = CompressMode::TargetSize;
         cfg.target_mb = 10.0;
         cfg.audio = AudioOption::Aac128k;
 
@@ -873,12 +721,10 @@ mod tests {
     fn cpu_target_size_builds_two_pass_nvenc_uses_multipass() {
         let media = sample_media();
         let mut cfg = AppConfig::default();
-        cfg.mode = CompressMode::TargetSize;
         cfg.target_mb = 25.0;
-        cfg.codec = VideoCodec::H264;
         cfg.two_pass = true;
 
-        // CPU path -> real 2-pass
+        // CPU path -> real 2-pass libx264
         cfg.use_gpu = false;
         let enc_cpu = AvailableEncoders {
             h264_cpu: true,
@@ -898,11 +744,12 @@ mod tests {
         );
         assert!(plan_cpu.is_two_pass);
         assert!(plan_cpu.pass1_args.is_some());
-        assert!(plan_cpu.final_args.contains(&"-faststart".to_string()) || plan_cpu.final_args.contains(&"+faststart".to_string()));
+        assert!(plan_cpu.final_args.contains(&"libx264".to_string()));
+        assert!(plan_cpu.final_args.contains(&"+faststart".to_string()));
         assert!(plan_cpu.final_args.contains(&"yuv420p".to_string()));
         assert!(plan_cpu.final_args.contains(&"0:V:0".to_string()));
 
-        // NVENC path -> single command with -multipass fullres
+        // NVENC path -> single command h264_nvenc with -multipass fullres
         cfg.use_gpu = true;
         let enc_gpu = AvailableEncoders {
             h264_gpu: Some(GpuVendor::Nvenc),
@@ -922,53 +769,20 @@ mod tests {
         );
         assert!(!plan_gpu.is_two_pass);
         assert!(plan_gpu.pass1_args.is_none());
+        assert!(plan_gpu.final_args.contains(&"h264_nvenc".to_string()));
         assert!(plan_gpu.final_args.contains(&"-multipass".to_string()));
         assert!(plan_gpu.final_args.contains(&"fullres".to_string()));
-    }
-
-    #[test]
-    fn cpu_h265_two_pass_uses_x265_stats_without_quote_escaping() {
-        let media = sample_media();
-        let mut cfg = AppConfig::default();
-        cfg.mode = CompressMode::TargetSize;
-        cfg.target_mb = 10.0;
-        cfg.codec = VideoCodec::H265;
-        cfg.use_gpu = false;
-        cfg.two_pass = true;
-        let enc = AvailableEncoders {
-            h265_cpu: true,
-            ..Default::default()
-        };
-        let mut reserved = HashSet::new();
-        let plan = build_encode_plan(
-            7,
-            Path::new("C:\\clip.mp4"),
-            &media,
-            &cfg,
-            &enc,
-            &ItemEdits::default(),
-            None,
-            None,
-            &mut reserved,
-        );
-        assert!(plan.is_two_pass);
-        let p1 = plan.pass1_args.unwrap();
-        assert!(p1.contains(&"-x265-stats".to_string()));
-        assert!(p1.contains(&"pass=1:log-level=error".to_string()));
-        assert!(plan.final_args.contains(&"-x265-stats".to_string()));
-        assert!(plan.final_args.contains(&"pass=2:log-level=error".to_string()));
     }
 
     #[test]
     fn per_file_mute_removes_audio_and_gives_full_bitrate_to_video() {
         let media = sample_media();
         let mut cfg = AppConfig::default();
-        cfg.mode = CompressMode::TargetSize;
         cfg.target_mb = 10.0;
         cfg.audio = AudioOption::Aac128k;
         cfg.use_gpu = true;
         let mut enc = AvailableEncoders::default();
-        enc.h265_gpu = Some(GpuVendor::Nvenc);
+        enc.h264_gpu = Some(GpuVendor::Nvenc);
 
         let unmuted = estimate_encode(&media, &cfg, &enc, &ItemEdits::default());
         let muted_edits = ItemEdits {
@@ -1003,9 +817,7 @@ mod tests {
     fn trim_places_ss_before_input_and_t_on_both_passes() {
         let media = sample_media();
         let mut cfg = AppConfig::default();
-        cfg.mode = CompressMode::TargetSize;
         cfg.target_mb = 10.0;
-        cfg.codec = VideoCodec::H264;
         cfg.use_gpu = false;
         cfg.two_pass = true;
         let enc = AvailableEncoders {
@@ -1062,26 +874,20 @@ mod tests {
     }
 
     #[test]
-    fn ratio_and_stream_copy_use_proportional_trimmed_size() {
+    fn stream_copy_uses_proportional_trimmed_size() {
         let media = sample_media(); // 60s, 100 MiB
         let mut cfg = AppConfig::default();
-        cfg.mode = CompressMode::Ratio;
-        cfg.ratio_pct = 50;
         let enc = AvailableEncoders::default();
-        let edits = ItemEdits {
-            trim_start: Some(10.0),
-            trim_end: Some(25.0), // 15s = 25% of file -> 25 MiB proportional -> 50% ratio = ~12.5 MiB
-            ..Default::default()
-        };
-        let est = estimate_encode(&media, &cfg, &enc, &edits);
-        let est_mb = est.estimated_bytes.unwrap() as f64 / (1024.0 * 1024.0);
-        assert!(est_mb > 11.0 && est_mb < 14.0, "est_mb={}", est_mb);
-
         let copy_edits = ItemEdits {
+            trim_start: Some(10.0),
+            trim_end: Some(25.0), // 15s = 25% of file -> ~25 MiB proportional
             stream_copy: true,
             mute: true,
-            ..edits
         };
+        let est = estimate_encode(&media, &cfg, &enc, &copy_edits);
+        let est_mb = est.estimated_bytes.unwrap() as f64 / (1024.0 * 1024.0);
+        assert!(est_mb > 24.0 && est_mb < 26.0, "est_mb={}", est_mb);
+
         let mut reserved = HashSet::new();
         cfg.strip_metadata = true;
         let plan = build_encode_plan(
@@ -1133,14 +939,12 @@ mod tests {
         );
         assert!(ffmpeg.is_file());
 
-        // 1. Hardware encoder detection (RTX 3050 should detect NVENC H264/H265, NOT AV1 NVENC)
+        // 1. Hardware encoder detection (RTX 3050 should detect NVENC H.264)
         let enc = detect_encoders(&ffmpeg);
         eprintln!("Detected encoders: {:?}", enc);
         assert_eq!(enc.h264_gpu, Some(GpuVendor::Nvenc));
-        assert_eq!(enc.h265_gpu, Some(GpuVendor::Nvenc));
-        assert_ne!(enc.av1_gpu, Some(GpuVendor::Nvenc));
 
-        // 2. Generate a tiny 2s 1080p60 test video with sine audio
+        // 2. Generate a tiny 2s 720p60 test video with sine audio
         let tmp = std::env::temp_dir().join("monopress_e2e");
         let _ = std::fs::create_dir_all(&tmp);
         let src = tmp.join("sample_src.mp4");
@@ -1170,11 +974,9 @@ mod tests {
         assert!(media.has_audio);
         assert!((media.duration_sec - 2.0).abs() < 0.3);
 
-        // 4. Run real NVENC HEVC Target Size compression
+        // 4. Run real NVENC H.264 Target Size compression
         let mut cfg_gpu = AppConfig::default();
-        cfg_gpu.mode = CompressMode::TargetSize;
         cfg_gpu.target_mb = 1.0;
-        cfg_gpu.codec = VideoCodec::H265;
         cfg_gpu.use_gpu = true;
         cfg_gpu.two_pass = true;
         cfg_gpu.overwrite_existing = true;
@@ -1201,14 +1003,12 @@ mod tests {
             String::from_utf8_lossy(&st_gpu.stderr)
         );
         let out_gpu_sz = std::fs::metadata(&plan_gpu.output_path).unwrap().len();
-        eprintln!("NVENC HEVC output size: {} bytes", out_gpu_sz);
+        eprintln!("NVENC H.264 output size: {} bytes", out_gpu_sz);
         assert!(out_gpu_sz > 10_000 && out_gpu_sz <= 1_100_000);
 
         // 5. Run real CPU H.264 2-pass compression
         let mut cfg_cpu = AppConfig::default();
-        cfg_cpu.mode = CompressMode::TargetSize;
         cfg_cpu.target_mb = 1.0;
-        cfg_cpu.codec = VideoCodec::H264;
         cfg_cpu.use_gpu = false;
         cfg_cpu.two_pass = true;
         cfg_cpu.suffix = crate::config::OutputSuffix::Compressed;

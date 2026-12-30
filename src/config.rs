@@ -3,31 +3,8 @@ use std::path::PathBuf;
 
 use crate::i18n::Lang;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum CompressMode {
-    #[default]
-    TargetSize,
-    Quality,
-    Ratio,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum VideoCodec {
-    H264,
-    #[default]
-    H265,
-    Av1,
-}
-
-impl VideoCodec {
-    pub fn label(self) -> &'static str {
-        match self {
-            VideoCodec::H264 => "H.264",
-            VideoCodec::H265 => "H.265",
-            VideoCodec::Av1 => "AV1",
-        }
-    }
-}
+pub const MIN_TARGET_MB: f64 = 0.5;
+pub const MAX_TARGET_MB: f64 = 100_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SpeedPreset {
@@ -42,7 +19,7 @@ impl SpeedPreset {
         match self {
             SpeedPreset::Fast => lang.pick("Быстро", "Fast"),
             SpeedPreset::Balanced => lang.pick("Баланс", "Balanced"),
-            SpeedPreset::Small => lang.pick("Меньше вес", "Small"),
+            SpeedPreset::Small => lang.pick("Качество", "Quality"),
         }
     }
 }
@@ -157,12 +134,8 @@ impl OutputSuffix {
 #[serde(default)]
 pub struct AppConfig {
     pub lang: Lang,
-    pub mode: CompressMode,
     pub target_mb: f64,
-    pub crf: u32,
     pub speed: SpeedPreset,
-    pub ratio_pct: u32,
-    pub codec: VideoCodec,
     pub use_gpu: bool,
     pub two_pass: bool,
     pub scale: ScaleOption,
@@ -183,12 +156,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             lang: Lang::Ru,
-            mode: CompressMode::TargetSize,
             target_mb: 10.0,
-            crf: 26,
             speed: SpeedPreset::Balanced,
-            ratio_pct: 50,
-            codec: VideoCodec::H265,
             use_gpu: true,
             two_pass: true,
             scale: ScaleOption::Keep,
@@ -208,37 +177,6 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn apply_discord_preset(&mut self) {
-        self.mode = CompressMode::TargetSize;
-        self.target_mb = 10.0;
-        self.codec = VideoCodec::H264;
-        if self.audio == AudioOption::Copy {
-            self.audio = AudioOption::Aac128k;
-        }
-        self.auto_downscale = true;
-    }
-
-    pub fn apply_telegram_preset(&mut self) {
-        self.mode = CompressMode::TargetSize;
-        self.target_mb = 50.0;
-        self.codec = VideoCodec::H265;
-        if self.audio == AudioOption::Copy {
-            self.audio = AudioOption::Aac128k;
-        }
-        self.auto_downscale = true;
-    }
-
-    pub fn is_discord_preset(&self) -> bool {
-        self.mode == CompressMode::TargetSize
-            && (self.target_mb - 10.0).abs() < 0.01
-            && self.codec == VideoCodec::H264
-    }
-
-    pub fn is_telegram_preset(&self) -> bool {
-        self.mode == CompressMode::TargetSize
-            && (self.target_mb - 50.0).abs() < 0.01
-            && self.codec == VideoCodec::H265
-    }
     pub fn data_dir() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA") {
             PathBuf::from(appdata).join("monopress")
@@ -270,14 +208,10 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
-        if !self.target_mb.is_finite() || self.target_mb < 0.5 {
+        if !self.target_mb.is_finite() || self.target_mb < MIN_TARGET_MB {
             self.target_mb = 10.0;
         }
-        self.target_mb = self.target_mb.clamp(0.5, 100_000.0);
-        self.crf = self.crf.clamp(18, 34);
-        if ![25, 50, 75].contains(&self.ratio_pct) {
-            self.ratio_pct = 50;
-        }
+        self.target_mb = self.target_mb.clamp(MIN_TARGET_MB, MAX_TARGET_MB);
         if let Some(ref d) = self.custom_output_dir {
             if d.trim().is_empty() {
                 self.custom_output_dir = None;
@@ -299,17 +233,32 @@ mod tests {
     fn config_sanitize_clamps_invalid_values() {
         let mut cfg = AppConfig {
             target_mb: f64::NAN,
-            crf: 99,
-            ratio_pct: 33,
             custom_output_dir: Some("   ".into()),
             custom_ffmpeg_dir: Some("".into()),
             ..Default::default()
         };
         cfg.sanitize();
         assert!((cfg.target_mb - 10.0).abs() < 1e-6);
-        assert_eq!(cfg.crf, 34);
-        assert_eq!(cfg.ratio_pct, 50);
         assert!(cfg.custom_output_dir.is_none());
         assert!(cfg.custom_ffmpeg_dir.is_none());
+    }
+
+    #[test]
+    fn legacy_config_json_ignores_removed_codec_and_mode_fields() {
+        let legacy = r#"{
+            "lang": "Ru",
+            "mode": "Quality",
+            "target_mb": 25.0,
+            "crf": 24,
+            "ratio_pct": 50,
+            "codec": "H265",
+            "use_gpu": true,
+            "auto_downscale": false
+        }"#;
+        let mut cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        cfg.sanitize();
+        assert!((cfg.target_mb - 25.0).abs() < 1e-6);
+        assert!(cfg.use_gpu);
+        assert!(!cfg.auto_downscale);
     }
 }
