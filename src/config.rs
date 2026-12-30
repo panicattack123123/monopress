@@ -1,10 +1,42 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::i18n::Lang;
 
+pub const DEFAULT_TARGET_MB: f64 = 20.0;
 pub const MIN_TARGET_MB: f64 = 0.5;
 pub const MAX_TARGET_MB: f64 = 100_000.0;
+
+static FORCE_PORTABLE: OnceLock<bool> = OnceLock::new();
+
+/// Initializes explicit `--portable` CLI override before `AppConfig::load()`.
+pub fn init_portable(force: bool) {
+    let _ = FORCE_PORTABLE.set(force);
+}
+
+fn resolve_data_dir(
+    exe_dir: Option<&Path>,
+    force_portable: bool,
+    appdata: Option<&str>,
+) -> (PathBuf, bool) {
+    if let Some(dir) = exe_dir {
+        let has_marker = dir.join("portable").exists()
+            || dir.join("portable.txt").exists()
+            || dir.join("config.json").is_file();
+        if force_portable || has_marker {
+            return (dir.to_path_buf(), true);
+        }
+    } else if force_portable {
+        return (PathBuf::from("."), true);
+    }
+
+    if let Some(appdata) = appdata.filter(|s| !s.trim().is_empty()) {
+        (PathBuf::from(appdata).join("monopress"), false)
+    } else {
+        (PathBuf::from(".").join("monopress_data"), true)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SpeedPreset {
@@ -84,6 +116,7 @@ pub enum AudioOption {
     #[default]
     Aac128k,
     Aac96k,
+    Opus64k,
     Copy,
     Mute,
 }
@@ -93,6 +126,7 @@ impl AudioOption {
         match self {
             AudioOption::Aac128k => "128k",
             AudioOption::Aac96k => "96k",
+            AudioOption::Opus64k => "Opus 64k",
             AudioOption::Copy => "Copy",
             AudioOption::Mute => "Mute",
         }
@@ -102,6 +136,7 @@ impl AudioOption {
         match self {
             AudioOption::Aac128k => 128_000,
             AudioOption::Aac96k => 96_000,
+            AudioOption::Opus64k => 64_000,
             AudioOption::Copy => {
                 if source_audio_bps > 0 {
                     source_audio_bps
@@ -156,7 +191,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             lang: Lang::Ru,
-            target_mb: 10.0,
+            target_mb: DEFAULT_TARGET_MB,
             speed: SpeedPreset::Balanced,
             use_gpu: true,
             two_pass: true,
@@ -177,12 +212,21 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    fn resolved_storage() -> (PathBuf, bool) {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let force_portable = *FORCE_PORTABLE.get().unwrap_or(&false);
+        let appdata = std::env::var("APPDATA").ok();
+        resolve_data_dir(exe_dir.as_deref(), force_portable, appdata.as_deref())
+    }
+
+    pub fn is_portable() -> bool {
+        Self::resolved_storage().1
+    }
+
     pub fn data_dir() -> PathBuf {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            PathBuf::from(appdata).join("monopress")
-        } else {
-            PathBuf::from(".").join("monopress_data")
-        }
+        Self::resolved_storage().0
     }
 
     pub fn config_path() -> PathBuf {
@@ -209,7 +253,7 @@ impl AppConfig {
 
     pub fn sanitize(&mut self) {
         if !self.target_mb.is_finite() || self.target_mb < MIN_TARGET_MB {
-            self.target_mb = 10.0;
+            self.target_mb = DEFAULT_TARGET_MB;
         }
         self.target_mb = self.target_mb.clamp(MIN_TARGET_MB, MAX_TARGET_MB);
         if let Some(ref d) = self.custom_output_dir {
@@ -238,9 +282,65 @@ mod tests {
             ..Default::default()
         };
         cfg.sanitize();
-        assert!((cfg.target_mb - 10.0).abs() < 1e-6);
+        assert!((cfg.target_mb - DEFAULT_TARGET_MB).abs() < 1e-6);
+        assert!((AppConfig::default().target_mb - 20.0).abs() < 1e-6);
         assert!(cfg.custom_output_dir.is_none());
         assert!(cfg.custom_ffmpeg_dir.is_none());
+    }
+
+    #[test]
+    fn opus_audio_option_roundtrips_and_estimates_64k() {
+        let cfg = AppConfig {
+            audio: AudioOption::Opus64k,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.audio, AudioOption::Opus64k);
+        assert_eq!(parsed.audio.label(), "Opus 64k");
+        assert_eq!(parsed.audio.estimated_bps(192_000), 64_000);
+    }
+
+    #[test]
+    fn portable_storage_resolves_markers_flag_and_appdata_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "monopress_portable_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // No markers, no flag -> %APPDATA%\monopress
+        let (dir, portable) = resolve_data_dir(Some(&base), false, Some("C:\\Users\\test\\AppData\\Roaming"));
+        assert!(!portable);
+        assert_eq!(dir, PathBuf::from("C:\\Users\\test\\AppData\\Roaming").join("monopress"));
+
+        // Explicit --portable flag -> exe dir without any marker file
+        let (dir, portable) = resolve_data_dir(Some(&base), true, Some("C:\\Users\\test\\AppData\\Roaming"));
+        assert!(portable);
+        assert_eq!(dir, base);
+
+        // `portable` marker file next to exe
+        std::fs::write(base.join("portable"), "").unwrap();
+        let (dir, portable) = resolve_data_dir(Some(&base), false, Some("C:\\Users\\test\\AppData\\Roaming"));
+        assert!(portable);
+        assert_eq!(dir, base);
+        let _ = std::fs::remove_file(base.join("portable"));
+
+        // `portable.txt` marker file next to exe
+        std::fs::write(base.join("portable.txt"), "").unwrap();
+        let (dir, portable) = resolve_data_dir(Some(&base), false, Some("C:\\Users\\test\\AppData\\Roaming"));
+        assert!(portable);
+        assert_eq!(dir, base);
+        let _ = std::fs::remove_file(base.join("portable.txt"));
+
+        // Existing `config.json` next to exe
+        std::fs::write(base.join("config.json"), "{}").unwrap();
+        let (dir, portable) = resolve_data_dir(Some(&base), false, Some("C:\\Users\\test\\AppData\\Roaming"));
+        assert!(portable);
+        assert_eq!(dir, base);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

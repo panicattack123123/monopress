@@ -28,6 +28,7 @@ impl GpuVendor {
 pub struct AvailableEncoders {
     pub h264_gpu: Option<GpuVendor>,
     pub h264_cpu: bool,
+    pub opus_audio: bool,
     pub probed: bool,
 }
 
@@ -71,12 +72,13 @@ fn h264_gpu_encoder_name(vendor: GpuVendor) -> &'static str {
     }
 }
 
-/// Detects compiled FFmpeg H.264 encoders and performs a fast 1-frame hardware sanity probe
+/// Detects compiled FFmpeg H.264/Opus encoders and performs a fast 1-frame hardware sanity probe
 /// for each GPU candidate so unsupported GPU encoders are never selected.
 pub fn detect_encoders(ffmpeg: &Path) -> AvailableEncoders {
     let mut avail = AvailableEncoders {
         h264_gpu: None,
         h264_cpu: true,
+        opus_audio: false,
         probed: true,
     };
 
@@ -89,20 +91,22 @@ pub fn detect_encoders(ffmpeg: &Path) -> AvailableEncoders {
     };
 
     let list = String::from_utf8_lossy(&out.stdout);
-    let has_enc = |name: &str| {
+    let has_enc = |kind: char, name: &str| {
         list.lines().any(|line| {
             let trimmed = line.trim_start();
             // Encoder lines look like: " V....D h264_nvenc  NVIDIA NVENC H.264 encoder"
-            trimmed.starts_with('V')
+            // or:                      " A....D libopus     libopus Opus (codec opus)"
+            trimmed.starts_with(kind)
                 && trimmed.split_whitespace().nth(1).map(|s| s == name).unwrap_or(false)
         })
     };
 
-    avail.h264_cpu = has_enc("libx264");
+    avail.h264_cpu = has_enc('V', "libx264");
+    avail.opus_audio = has_enc('A', "libopus");
 
     for vendor in [GpuVendor::Nvenc, GpuVendor::Qsv, GpuVendor::Amf] {
         let name = h264_gpu_encoder_name(vendor);
-        if has_enc(name) && probe_gpu_encoder_1frame(ffmpeg, name) {
+        if has_enc('V', name) && probe_gpu_encoder_1frame(ffmpeg, name) {
             avail.h264_gpu = Some(vendor);
             break;
         }
@@ -253,11 +257,14 @@ pub fn estimate_encode(
     let mut audio_bps = initial_audio_bps;
     let mut audio_auto_lowered = false;
     if audio_bps > 0 && cfg.audio != AudioOption::Copy && total_bps * 0.35 < audio_bps as f64 {
-        audio_bps = 64_000;
-        audio_auto_lowered = true;
+        audio_bps = audio_bps.min(64_000);
         if total_bps * 0.45 < audio_bps as f64 {
-            audio_bps = 48_000;
+            audio_bps = audio_bps.min(48_000);
         }
+        if cfg.audio == AudioOption::Opus64k && total_bps * 0.50 < audio_bps as f64 {
+            audio_bps = audio_bps.min(32_000);
+        }
+        audio_auto_lowered = audio_bps < initial_audio_bps;
     }
 
     let raw_video_bps = total_bps - audio_bps as f64;
@@ -547,7 +554,18 @@ pub fn build_encode_plan(
         match cfg.audio {
             AudioOption::Copy => vec!["-c:a".into(), "copy".into()],
             AudioOption::Mute => vec!["-an".into()],
-            AudioOption::Aac128k | AudioOption::Aac96k => {
+            AudioOption::Opus64k if encoders.opus_audio => {
+                let kbps = (est.effective_audio_bps / 1000).max(32);
+                vec![
+                    "-c:a".into(),
+                    "libopus".into(),
+                    "-b:a".into(),
+                    format!("{}k", kbps),
+                    "-af".into(),
+                    "aformat=channel_layouts=stereo|mono".into(),
+                ]
+            }
+            AudioOption::Aac128k | AudioOption::Aac96k | AudioOption::Opus64k => {
                 let kbps = (est.effective_audio_bps / 1000).max(48);
                 vec![
                     "-c:a".into(),
@@ -919,6 +937,92 @@ mod tests {
     }
 
     #[test]
+    fn opus_64k_builds_libopus_args_and_falls_back_when_unavailable() {
+        let media = sample_media();
+        let cfg = AppConfig {
+            target_mb: 20.0,
+            audio: AudioOption::Opus64k,
+            use_gpu: false,
+            two_pass: false,
+            ..Default::default()
+        };
+
+        let enc_opus = AvailableEncoders {
+            h264_cpu: true,
+            opus_audio: true,
+            probed: true,
+            ..Default::default()
+        };
+        let mut reserved = HashSet::new();
+        let plan = build_encode_plan(
+            20,
+            Path::new("C:\\clip.mp4"),
+            &media,
+            &cfg,
+            &enc_opus,
+            &ItemEdits::default(),
+            None,
+            None,
+            &mut reserved,
+        );
+        assert!(plan.final_args.contains(&"libopus".to_string()));
+        assert!(plan.final_args.contains(&"64k".to_string()));
+        assert!(plan
+            .final_args
+            .contains(&"aformat=channel_layouts=stereo|mono".to_string()));
+
+        // When FFmpeg lacks libopus, gracefully fall back to AAC at 64k
+        let enc_no_opus = AvailableEncoders {
+            h264_cpu: true,
+            opus_audio: false,
+            probed: true,
+            ..Default::default()
+        };
+        let plan_fb = build_encode_plan(
+            21,
+            Path::new("C:\\clip.mp4"),
+            &media,
+            &cfg,
+            &enc_no_opus,
+            &ItemEdits::default(),
+            None,
+            None,
+            &mut reserved,
+        );
+        assert!(plan_fb.final_args.contains(&"aac".to_string()));
+        assert!(plan_fb.final_args.contains(&"64k".to_string()));
+        assert!(!plan_fb.final_args.contains(&"libopus".to_string()));
+    }
+
+    #[test]
+    fn opus_64k_auto_lowering_only_triggers_below_64k() {
+        let mut media = sample_media();
+        // ~170 kbps total: 35% of 170k = 59.5k < 64k, but 45% of 170k = 76.5k > 64k
+        // -> stays at 64k and must NOT report audio_auto_lowered
+        media.duration_sec = 480.0;
+        let cfg = AppConfig {
+            target_mb: 10.0,
+            audio: AudioOption::Opus64k,
+            ..Default::default()
+        };
+        let enc = AvailableEncoders {
+            h264_cpu: true,
+            opus_audio: true,
+            probed: true,
+            ..Default::default()
+        };
+        let est = estimate_encode(&media, &cfg, &enc, &ItemEdits::default());
+        assert_eq!(est.effective_audio_bps, 64_000);
+        assert!(!est.audio_auto_lowered);
+
+        // Extreme duration -> drops below 64k and reports audio_auto_lowered
+        media.duration_sec = 1800.0;
+        let est_low = estimate_encode(&media, &cfg, &enc, &ItemEdits::default());
+        assert!(est_low.effective_audio_bps <= 48_000);
+        assert!(est_low.audio_auto_lowered);
+    }
+
+    #[test]
     fn batch_output_paths_never_collide() {
         let cfg = AppConfig::default();
         let mut reserved = HashSet::new();
@@ -1094,6 +1198,41 @@ mod tests {
         );
         let tm_sz = std::fs::metadata(&plan_tm.output_path).unwrap().len();
         assert!(tm_sz <= 1_048_576, "Trimmed output exceeded 1 MiB: {}", tm_sz);
+
+        // 7. Test real Opus 64k MP4 encode if libopus is compiled in
+        if enc.opus_audio {
+            let cfg_opus = AppConfig {
+                target_mb: 1.0,
+                use_gpu: false,
+                two_pass: false,
+                audio: AudioOption::Opus64k,
+                overwrite_existing: true,
+                ..Default::default()
+            };
+            let plan_opus = build_encode_plan(
+                104,
+                &src,
+                &media,
+                &cfg_opus,
+                &enc,
+                &ItemEdits::default(),
+                None,
+                None,
+                &mut reserved,
+            );
+            let st_opus = Command::new(&ffmpeg)
+                .args(&plan_opus.final_args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            assert!(
+                st_opus.status.success(),
+                "Opus 64k encode failed: {}",
+                String::from_utf8_lossy(&st_opus.stderr)
+            );
+            let opus_info = crate::probe::probe_media(&tools, &plan_opus.output_path).unwrap();
+            assert!(opus_info.has_audio, "Opus output must contain an audio stream");
+        }
 
         // Clean up temp test folder
         let _ = std::fs::remove_dir_all(&tmp);

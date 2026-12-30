@@ -959,10 +959,45 @@ impl MonopressApp {
                 for opt in [
                     AudioOption::Aac128k,
                     AudioOption::Aac96k,
+                    AudioOption::Opus64k,
                     AudioOption::Copy,
                     AudioOption::Mute,
                 ] {
-                    if pill_toggle(ui, opt.label(), self.config.audio == opt) {
+                    let opus_unavailable =
+                        opt == AudioOption::Opus64k && self.encoders.probed && !self.encoders.opus_audio;
+                    let tip = match opt {
+                        AudioOption::Aac128k => lang.pick(
+                            "AAC 128 kbps — максимальная совместимость",
+                            "AAC 128 kbps — universal compatibility",
+                        ),
+                        AudioOption::Aac96k => lang.pick(
+                            "AAC 96 kbps — меньше вес, универсальный формат",
+                            "AAC 96 kbps — smaller size, universal compatibility",
+                        ),
+                        AudioOption::Opus64k if opus_unavailable => lang.pick(
+                            "libopus не поддерживается текущей сборкой FFmpeg",
+                            "libopus is not available in the detected FFmpeg build",
+                        ),
+                        AudioOption::Opus64k => lang.pick(
+                            "Opus 64 kbps — лучшее качество/размер (Discord, Telegram)",
+                            "Opus 64 kbps — better quality/size (Discord, Telegram)",
+                        ),
+                        AudioOption::Copy => lang.pick(
+                            "Оставить исходную аудиодорожку без перекодирования",
+                            "Copy original audio stream without re-encoding",
+                        ),
+                        AudioOption::Mute => lang.pick(
+                            "Убрать звук (весь битрейт на видео)",
+                            "Remove audio (full bitrate budget for video)",
+                        ),
+                    };
+                    if pill_toggle_enabled(
+                        ui,
+                        opt.label(),
+                        self.config.audio == opt,
+                        !opus_unavailable,
+                        tip,
+                    ) {
                         self.config.audio = opt;
                         dirty = true;
                     }
@@ -1205,11 +1240,20 @@ impl MonopressApp {
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    let is_portable = AppConfig::is_portable();
+                    let ver_text = if is_portable {
+                        format!("v{} · portable", env!("CARGO_PKG_VERSION"))
+                    } else {
+                        format!("v{}", env!("CARGO_PKG_VERSION"))
+                    };
+                    let lbl = ui.label(
+                        RichText::new(ver_text)
                             .font(FontId::new(10.0, FontFamily::Monospace))
                             .color(th.muted),
                     );
+                    if is_portable {
+                        lbl.on_hover_text(AppConfig::config_path().display().to_string());
+                    }
                 });
             });
         });
@@ -1232,17 +1276,29 @@ impl MonopressApp {
                     .strong(),
             );
             ui.add_space(3.0);
+            let is_portable = AppConfig::is_portable();
             ui.label(
-                RichText::new(lang.pick(
-                    "Положите ffmpeg.exe рядом с monopress.exe, в %LOCALAPPDATA%\\mono\\bin или добавьте в PATH.",
-                    "Place ffmpeg.exe next to monopress.exe, in %LOCALAPPDATA%\\mono\\bin, or in PATH.",
-                ))
+                RichText::new(if is_portable {
+                    lang.pick(
+                        "Положите ffmpeg.exe рядом с monopress.exe или добавьте в PATH.",
+                        "Place ffmpeg.exe next to monopress.exe or in PATH.",
+                    )
+                } else {
+                    lang.pick(
+                        "Положите ffmpeg.exe рядом с monopress.exe, в %LOCALAPPDATA%\\mono\\bin или добавьте в PATH.",
+                        "Place ffmpeg.exe next to monopress.exe, in %LOCALAPPDATA%\\mono\\bin, or in PATH.",
+                    )
+                })
                 .font(FontId::new(10.5, FontFamily::Proportional))
                 .color(th.muted),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if pill_button(ui, lang.pick("Открыть mono\\bin", "Open mono\\bin")) {
+                if is_portable {
+                    if pill_button(ui, lang.pick("Папка .exe", "App folder")) {
+                        open_folder(&AppConfig::data_dir());
+                    }
+                } else if pill_button(ui, lang.pick("Открыть mono\\bin", "Open mono\\bin")) {
                     open_folder(&ToolPaths::mono_bin_dir());
                 }
                 if pill_button(ui, lang.pick("Указать папку", "Select folder")) {
@@ -1851,6 +1907,10 @@ impl MonopressApp {
                     savings_percent(ready_orig_total, ready_est_total)
                 )
             }
+        } else if self.config.audio == AudioOption::Opus64k
+            && (!self.encoders.probed || self.encoders.opus_audio)
+        {
+            "MP4 · H.264 · Opus".to_string()
         } else {
             "MP4 · H.264".to_string()
         };
@@ -2831,6 +2891,44 @@ fn pill_toggle(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     ui.add(btn).clicked()
 }
 
+fn pill_toggle_enabled(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let th = active_tokens(ui.ctx());
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .font(FontId::new(10.5, FontFamily::Monospace))
+            .color(if active && enabled {
+                th.accent_fg
+            } else {
+                th.muted
+            }),
+    )
+    .fill(if active && enabled {
+        th.accent
+    } else {
+        th.surface
+    })
+    .stroke(Stroke::new(
+        1.0_f32,
+        if active && enabled {
+            th.accent
+        } else {
+            th.border
+        },
+    ))
+    .rounding(Rounding::same(th.radius_kbd))
+    .min_size(Vec2::new(0.0, 22.0));
+    ui.add_enabled(enabled, btn)
+        .on_hover_text(tooltip)
+        .on_disabled_hover_text(tooltip)
+        .clicked()
+}
+
 fn pill_button(ui: &mut egui::Ui, label: &str) -> bool {
     let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
@@ -3079,6 +3177,10 @@ mod tests {
     fn step_target_mb_follows_clean_grid_and_clamps() {
         assert!((step_target_mb(10.0, 1, false) - 15.0).abs() < 1e-6);
         assert!((step_target_mb(10.0, -1, false) - 9.0).abs() < 1e-6);
+        assert!((step_target_mb(20.0, 1, false) - 25.0).abs() < 1e-6);
+        assert!((step_target_mb(20.0, -1, false) - 15.0).abs() < 1e-6);
+        assert!((step_target_mb(20.0, 1, true) - 21.0).abs() < 1e-6);
+        assert!((step_target_mb(20.0, -1, true) - 19.0).abs() < 1e-6);
         assert!((step_target_mb(1.0, -1, false) - 0.5).abs() < 1e-6);
         assert!((step_target_mb(0.5, -1, false) - 0.5).abs() < 1e-6);
         assert!((step_target_mb(0.5, 1, false) - 1.0).abs() < 1e-6);

@@ -12,8 +12,8 @@ Minimalist monochrome native Windows 11 video compressor in Rust — built for h
 ## Features
 
 - **Unified Target Size (`MB · H.264`)**:
-  - Minimal typographic Target Size card with live before/after savings summary, direct numeric MB input, and mouse-wheel adjustment (`Shift` for fine step).
-  - Universal **H.264 (`yuv420p` + `+faststart`)** output with automatic GPU acceleration (toggleable in Settings) and automatic Target Size overshoot retry so clips strictly fit under the chosen limit.
+  - Minimal typographic Target Size card (defaults to **20 MB** for Discord's standard upload limit) with live before/after savings summary, direct numeric MB input, and mouse-wheel adjustment (`Shift` for fine step).
+  - Universal **H.264 (`yuv420p` + `+faststart`)** video output with **AAC (`128k` / `96k`)** or optional **Opus (`64k`, via `libopus`)** audio, automatic GPU acceleration (toggleable in Settings), and automatic Target Size overshoot retry so clips strictly fit under the chosen limit.
 - **Per-File Trim & Mute Before Encoding**:
   - **Inline Filmstrip Trimmer**: 6-frame keyframe filmstrip (~0.18s extraction on demand, 0% CPU idle), draggable dual range handles, mouse-wheel timecode inputs (`±1s` / `Shift ±0.1s` / `Ctrl ±5s`), optional instant **Stream Copy (`-c copy`)**, and exact `-ss` (before `-i`) + `-t` passed identically to both 2-pass steps.
   - **Per-File Mute (`-an`)**: Allocates 100% of the Target Size bitrate budget to video.
@@ -41,7 +41,10 @@ The compiled binary will be at `target/release/monopress.exe`.
 
 ## Data Storage & Privacy
 
-100% local with zero telemetry. Configuration is stored at `%APPDATA%\monopress\config.json`.
+100% local with zero telemetry.
+
+- **Standard mode:** Configuration is stored at `%APPDATA%\monopress\config.json`.
+- **100% Portable mode (zero `%APPDATA%` writes):** Place an empty `portable` (or `portable.txt`) file or a `config.json` next to `monopress.exe`, or launch with `--portable`. Configuration is then read and saved exclusively in `config.json` next to `monopress.exe` (and `ffmpeg.exe` placed in the same folder is picked up automatically).
 
 ## mono suite
 

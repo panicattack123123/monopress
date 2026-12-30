@@ -22,11 +22,14 @@ fn main() -> eframe::Result<()> {
     mono_core::win::enable_per_monitor_dpi();
 
     let mut start_minimized = false;
+    let mut force_portable = false;
     let mut cli_paths: Vec<PathBuf> = Vec::new();
 
     for arg in std::env::args().skip(1) {
         if arg == "--minimized" {
             start_minimized = true;
+        } else if arg == "--portable" {
+            force_portable = true;
         } else if arg == "--no-tray" {
             // handled by mono_core::win::should_hide_child_tray()
         } else if !arg.starts_with("--") {
@@ -36,6 +39,8 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+
+    config::init_portable(force_portable);
 
     // Stage CLI file paths BEFORE SingleInstanceGuard::acquire() so if another
     // instance is already running, the paths are on disk the instant it wakes up.
