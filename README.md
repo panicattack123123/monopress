@@ -7,7 +7,7 @@ Minimalist monochrome native Windows 11 video compressor in Rust — built for h
 [![Platform](https://img.shields.io/badge/Platform-Windows_11-18181B?style=flat-square&labelColor=09090B)](https://panicattack123123.github.io/mono/)
 [![License](https://img.shields.io/badge/License-MIT-18181B?style=flat-square&labelColor=09090B)](LICENSE)
 
-![monopress screenshot](assets/screenshot.png)
+<img src="assets/screenshot.png" alt="mono.press Neutral Studio UI" width="420" />
 
 ## Features
 
