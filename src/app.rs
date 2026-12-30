@@ -1014,7 +1014,39 @@ impl MonopressApp {
             });
 
             // Encoding & privacy toggles
+            let is_encoding = self.batch_active || self.worker.control.is_encoding();
             ui.horizontal_wrapped(|ui| {
+                let has_gpu = self.encoders.has_gpu();
+                let gpu_label = match self.encoders.best_gpu_tag() {
+                    Some(tag) => format!("GPU ({})", tag),
+                    None => "GPU".to_string(),
+                };
+                let gpu_tip = if !has_gpu && self.encoders.probed {
+                    lang.pick(
+                        "Аппаратный H.264 GPU-энкодер не обнаружен",
+                        "No hardware H.264 GPU encoder detected",
+                    )
+                } else {
+                    lang.pick(
+                        "Аппаратное ускорение H.264 (снимите для CPU 2-pass)",
+                        "Hardware H.264 acceleration (uncheck for CPU 2-pass)",
+                    )
+                };
+                if ui
+                    .add_enabled(
+                        has_gpu && !is_encoding,
+                        egui::Checkbox::new(
+                            &mut self.config.use_gpu,
+                            RichText::new(gpu_label)
+                                .font(FontId::new(11.0, FontFamily::Proportional))
+                                .color(th.muted),
+                        ),
+                    )
+                    .on_hover_text(gpu_tip)
+                    .changed()
+                {
+                    dirty = true;
+                }
                 if ui
                     .checkbox(
                         &mut self.config.two_pass,
@@ -1775,8 +1807,8 @@ impl MonopressApp {
         }
     }
 
-    /// Unified Neutral Studio bottom panel: single Target Size (MB · H.264) selector
-    /// with inline numeric stepper + 4 quick size chips, followed by GPU/CPU + Compress CTA.
+    /// Minimal Swiss-typographic bottom panel: single Target Size hero card
+    /// (live total savings readout + large editable MB number) + full-width Compress CTA.
     fn render_bottom_panel(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
         let th = self.theme.tokens;
@@ -1784,10 +1816,44 @@ impl MonopressApp {
         let ready_count = self.queue.iter().filter(|i| i.is_ready_to_compress()).count();
         let mut dirty = false;
 
-        const QUICK_MB: [f64; 4] = [10.0, 25.0, 50.0, 100.0];
-        let matches_quick = QUICK_MB
-            .iter()
-            .any(|&v| (self.config.target_mb - v).abs() < 0.01);
+        let mut ready_orig_total: u64 = 0;
+        let mut ready_est_total: u64 = 0;
+        let mut ready_est_count: usize = 0;
+        let mut all_under_target = true;
+        for item in &self.queue {
+            if item.is_ready_to_compress() {
+                if let Some(ref media) = item.media {
+                    let est = estimate_encode(media, &self.config, &self.encoders, &item.edits);
+                    if let Some(est_b) = est.estimated_bytes {
+                        ready_orig_total = ready_orig_total.saturating_add(item.file_size);
+                        ready_est_total = ready_est_total.saturating_add(est_b);
+                        ready_est_count += 1;
+                        if !est.already_smaller_than_target {
+                            all_under_target = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        let summary_line = if ready_est_count > 0 && ready_orig_total > 0 {
+            if all_under_target {
+                format!(
+                    "{} → {}",
+                    format_bytes(ready_orig_total),
+                    lang.pick("уже меньше цели", "already under target")
+                )
+            } else {
+                format!(
+                    "{} → ~{} ({})",
+                    format_bytes(ready_orig_total),
+                    format_bytes(ready_est_total),
+                    savings_percent(ready_orig_total, ready_est_total)
+                )
+            }
+        } else {
+            "MP4 · H.264".to_string()
+        };
 
         egui::TopBottomPanel::bottom("monopress_bottom")
             .frame(
@@ -1799,88 +1865,93 @@ impl MonopressApp {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 9.0;
 
-                // Row 1: Unified Target Size card (single MB input + quick target chips)
-                Frame::none()
+                // Row 1: Swiss typographic target-size card
+                let edit_id = Id::new("monopress_target_mb_hero");
+                let is_focused = ctx.memory(|m| m.has_focus(edit_id));
+                let shift_held = ctx.input(|i| i.modifiers.shift);
+
+                let card_out = Frame::none()
                     .fill(th.bg)
                     .stroke(Stroke::new(1.0_f32, th.border))
                     .rounding(Rounding::same(th.radius_card))
-                    .inner_margin(Margin::symmetric(10.0, 9.0))
+                    .inner_margin(Margin::symmetric(13.0, 10.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 8.0;
 
-                        // Header: "Целевой размер · H.264" on left, [−] [10] MB [+] on right
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                RichText::new(lang.pick("Целевой размер", "Target size"))
-                                    .font(FontId::new(12.0, FontFamily::Proportional))
-                                    .color(th.text)
-                                    .strong(),
-                            );
-                            ui.label(
-                                RichText::new("· H.264")
-                                    .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(th.muted),
-                            );
-
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let shift_held = ctx.input(|i| i.modifiers.shift);
-
-                                if size_stepper_btn(
-                                    ui,
-                                    "+",
-                                    self.config.target_mb < MAX_TARGET_MB,
-                                    lang.pick(
-                                        "Увеличить целевой размер (Shift — точнее)",
-                                        "Increase target size (Shift for fine step)",
-                                    ),
-                                ) {
-                                    self.config.target_mb =
-                                        step_target_mb(self.config.target_mb, 1, shift_held);
-                                    self.sync_target_mb_text();
-                                    dirty = true;
-                                }
-
+                            ui.set_min_height(34.0);
+                            // Left: Title + live savings summary
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(
-                                    RichText::new("MB")
+                                    RichText::new(lang.pick("Итоговый вес", "Target size"))
+                                        .font(FontId::new(12.5, FontFamily::Proportional))
+                                        .color(th.text)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(&summary_line)
                                         .font(FontId::new(10.5, FontFamily::Monospace))
                                         .color(th.muted),
                                 );
+                            });
 
-                                let edit_resp = ui
-                                    .scope(|ui| {
-                                        if !matches_quick {
-                                            ui.visuals_mut().widgets.inactive.bg_stroke =
-                                                Stroke::new(1.0_f32, th.accent);
-                                        }
-                                        let edit = egui::TextEdit::singleline(&mut self.target_mb_text)
-                                            .font(FontId::new(11.5, FontFamily::Monospace))
-                                            .horizontal_align(Align::Center)
-                                            .desired_width(50.0)
-                                            .margin(Vec2::new(5.0, 3.0));
-                                        ui.add(edit)
-                                    })
-                                    .inner
-                                    .on_hover_text(lang.pick(
-                                        "Введите целевой вес в МБ (можно крутить колёсико мыши)",
-                                        "Enter target size in MB (mouse wheel adjusts value)",
-                                    ));
+                            // Right: Compact typographic editable MB pill (pure right_to_left, never stretches)
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let pill_fill = if is_focused { th.elevated } else { th.surface };
+                                let pill_stroke = if is_focused { th.accent } else { th.border };
 
-                                if edit_resp.hovered() {
-                                    let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
-                                    if scroll_y.abs() >= 0.5 {
-                                        let dir = if scroll_y > 0.0 { 1 } else { -1 };
-                                        self.config.target_mb = step_target_mb(
-                                            self.config.target_mb,
-                                            dir,
-                                            shift_held,
+                                let pill_out = Frame::none()
+                                    .fill(pill_fill)
+                                    .stroke(Stroke::new(1.0_f32, pill_stroke))
+                                    .rounding(Rounding::same(th.radius_control))
+                                    .inner_margin(Margin::symmetric(10.0, 5.0))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(
+                                            RichText::new("MB")
+                                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                                .color(th.muted),
                                         );
-                                        self.sync_target_mb_text();
-                                        dirty = true;
-                                    }
+                                        let edit = egui::TextEdit::singleline(
+                                            &mut self.target_mb_text,
+                                        )
+                                        .id(edit_id)
+                                        .frame(false)
+                                        .font(FontId::new(18.0, FontFamily::Monospace))
+                                        .text_color(th.text)
+                                        .horizontal_align(Align::RIGHT)
+                                        .desired_width(64.0)
+                                        .margin(Vec2::new(2.0, 0.0));
+                                        ui.add(edit)
+                                    });
+
+                                let edit_resp = pill_out.inner;
+                                let pill_rect = pill_out.response.rect;
+                                let pill_interact = ui.interact(
+                                    pill_rect,
+                                    Id::new("monopress_target_mb_pill"),
+                                    Sense::click(),
+                                );
+
+                                if !is_focused
+                                    && (pill_interact.hovered() || edit_resp.hovered())
+                                {
+                                    ui.painter().rect_stroke(
+                                        pill_rect,
+                                        Rounding::same(th.radius_control),
+                                        Stroke::new(1.0_f32, th.border_strong),
+                                    );
                                 }
+                                if pill_interact.clicked() && !is_focused {
+                                    ctx.memory_mut(|m| m.request_focus(edit_id));
+                                }
+                                pill_interact
+                                    .on_hover_cursor(egui::CursorIcon::Text)
+                                    .on_hover_text(lang.pick(
+                                        "Введите вес в МБ или покрутите колёсико мыши",
+                                        "Type target size in MB or scroll mouse wheel",
+                                    ));
 
                                 if edit_resp.changed() {
                                     let clean = self.target_mb_text.replace(',', ".");
@@ -1896,106 +1967,24 @@ impl MonopressApp {
                                 if edit_resp.lost_focus() {
                                     self.sync_target_mb_text();
                                 }
-
-                                if size_stepper_btn(
-                                    ui,
-                                    "−",
-                                    self.config.target_mb > MIN_TARGET_MB,
-                                    lang.pick(
-                                        "Уменьшить целевой размер (Shift — точнее)",
-                                        "Decrease target size (Shift for fine step)",
-                                    ),
-                                ) {
-                                    self.config.target_mb =
-                                        step_target_mb(self.config.target_mb, -1, shift_held);
-                                    self.sync_target_mb_text();
-                                    dirty = true;
-                                }
                             });
-                        });
-
-                        // 4 uniform quick-select target size chips
-                        let presets: [(f64, &str, &str, &str); 4] = [
-                            (
-                                10.0,
-                                "10 MB",
-                                "Discord",
-                                lang.pick(
-                                    "10 MB · H.264 — гарантированное воспроизведение в чате Discord",
-                                    "10 MB · H.264 — guaranteed inline playback in Discord",
-                                ),
-                            ),
-                            (
-                                25.0,
-                                "25 MB",
-                                lang.pick("Средний", "Medium"),
-                                lang.pick(
-                                    "25 MB · H.264 — почта (Gmail) и короткие клипы",
-                                    "25 MB · H.264 — email (Gmail) and medium clips",
-                                ),
-                            ),
-                            (
-                                50.0,
-                                "50 MB",
-                                "Telegram",
-                                lang.pick(
-                                    "50 MB · H.264 — чёткие клипы для Telegram (с Mute = GIF)",
-                                    "50 MB · H.264 — crisp Telegram clips (with Mute = auto-GIF)",
-                                ),
-                            ),
-                            (
-                                100.0,
-                                "100 MB",
-                                lang.pick("Большой", "Large"),
-                                lang.pick(
-                                    "100 MB · H.264 — длинные ролики с высоким битрейтом",
-                                    "100 MB · H.264 — long or high-bitrate clips",
-                                ),
-                            ),
-                        ];
-
-                        ui.columns(4, |cols| {
-                            for (idx, (mb, title, caption, tip)) in presets.iter().enumerate() {
-                                let active = (self.config.target_mb - mb).abs() < 0.01;
-                                if size_preset_chip(&mut cols[idx], title, caption, active, tip) {
-                                    self.config.target_mb = *mb;
-                                    self.sync_target_mb_text();
-                                    dirty = true;
-                                }
-                            }
                         });
                     });
 
-                // Row 2: Compact GPU/CPU pill + primary Compress / Cancel CTA
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                    let has_gpu = self.encoders.has_gpu();
-                    let gpu_active = self.config.use_gpu && has_gpu;
-                    let engine_label = if gpu_active {
-                        self.encoders.best_gpu_tag().unwrap_or("GPU")
-                    } else {
-                        "CPU"
-                    };
-                    let gpu_tip = if !has_gpu && self.encoders.probed {
-                        lang.pick(
-                            "Аппаратный H.264 GPU-энкодер не обнаружен",
-                            "No hardware H.264 GPU encoder detected",
-                        )
-                    } else {
-                        lang.pick("Переключить GPU / CPU (H.264)", "Toggle GPU / CPU (H.264)")
-                    };
-                    if gpu_pill_button(
-                        ui,
-                        engine_label,
-                        gpu_active,
-                        has_gpu && !is_encoding,
-                        gpu_tip,
-                    ) {
-                        self.config.use_gpu = !self.config.use_gpu;
+                // Mouse-wheel adjustment anywhere over the target-size card
+                if card_out.response.hovered() || ui.rect_contains_pointer(card_out.response.rect) {
+                    let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                    if scroll_y.abs() >= 0.5 {
+                        let dir = if scroll_y > 0.0 { 1 } else { -1 };
+                        self.config.target_mb =
+                            step_target_mb(self.config.target_mb, dir, shift_held);
+                        self.sync_target_mb_text();
                         dirty = true;
                     }
+                }
 
+                // Row 2: Full-width centered primary Compress / Cancel CTA
+                ui.with_layout(Layout::top_down_justified(Align::Center), |ui| {
                     let cta_w = ui.available_width().max(120.0);
                     if is_encoding {
                         let cancel_btn = egui::Button::new(
@@ -2007,7 +1996,7 @@ impl MonopressApp {
                         .fill(th.surface)
                         .stroke(Stroke::new(1.0_f32, th.danger))
                         .rounding(Rounding::same(th.radius_control))
-                        .min_size(Vec2::new(cta_w, 36.0));
+                        .min_size(Vec2::new(cta_w, 38.0));
                         if ui.add(cancel_btn).clicked() {
                             self.worker.control.cancel_all();
                         }
@@ -2030,7 +2019,7 @@ impl MonopressApp {
                             if can_start { th.accent } else { th.border },
                         ))
                         .rounding(Rounding::same(th.radius_control))
-                        .min_size(Vec2::new(cta_w, 36.0));
+                        .min_size(Vec2::new(cta_w, 38.0));
                         if ui.add_enabled(can_start, cta_btn).clicked() {
                             self.start_compression();
                         }
@@ -2564,108 +2553,6 @@ fn wheel_time_step(ctx: &egui::Context) -> f64 {
 // Neutral Studio UI helpers (Design 2C + ghost vector icons)
 // ---------------------------------------------------------------------------
 
-fn size_preset_chip(
-    ui: &mut egui::Ui,
-    title: &str,
-    caption: &str,
-    active: bool,
-    tooltip: &str,
-) -> bool {
-    let th = active_tokens(ui.ctx());
-    let desired = Vec2::new(ui.available_width(), 40.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    let hovered = resp.hovered();
-
-    let fill = if active {
-        th.elevated
-    } else if hovered {
-        th.elevated.gamma_multiply(0.85)
-    } else {
-        th.surface
-    };
-    let stroke = if active {
-        th.accent
-    } else if hovered {
-        th.border_strong
-    } else {
-        th.border
-    };
-
-    let p = ui.painter();
-    p.rect(
-        rect,
-        Rounding::same(th.radius_control),
-        fill,
-        Stroke::new(1.0_f32, stroke),
-    );
-    if active {
-        p.circle_filled(
-            Pos2::new(rect.right() - 8.0, rect.top() + 9.0),
-            2.2,
-            th.accent,
-        );
-    }
-    p.text(
-        Pos2::new(rect.left() + 9.0, rect.top() + 6.5),
-        Align2::LEFT_TOP,
-        title,
-        FontId::new(11.5, FontFamily::Monospace),
-        if active || hovered {
-            th.text
-        } else {
-            th.text.gamma_multiply(0.90)
-        },
-    );
-    p.text(
-        Pos2::new(rect.left() + 9.0, rect.bottom() - 6.5),
-        Align2::LEFT_BOTTOM,
-        caption,
-        FontId::new(9.5, FontFamily::Proportional),
-        th.muted,
-    );
-
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
-        .clicked()
-}
-
-fn size_stepper_btn(ui: &mut egui::Ui, text: &str, enabled: bool, tooltip: &str) -> bool {
-    let th = active_tokens(ui.ctx());
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), sense);
-    let hovered = enabled && resp.hovered();
-
-    let fill = if hovered { th.elevated } else { th.surface };
-    let stroke = if hovered { th.border_strong } else { th.border };
-    let p = ui.painter();
-    p.rect(
-        rect,
-        Rounding::same(th.radius_control),
-        fill,
-        Stroke::new(1.0_f32, stroke),
-    );
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::new(12.0, FontFamily::Monospace),
-        if !enabled {
-            th.muted.gamma_multiply(0.4)
-        } else if hovered {
-            th.text
-        } else {
-            th.muted
-        },
-    );
-
-    let r = if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    };
-    r.on_hover_text(tooltip).clicked() && enabled
-}
-
 fn step_target_mb(current: f64, dir: i32, fine: bool) -> f64 {
     let next = if fine {
         let step = if current < 10.0 || (dir < 0 && current <= 10.0) {
@@ -2705,48 +2592,6 @@ fn step_target_mb(current: f64, dir: i32, fine: bool) -> f64 {
     };
     let rounded = (next * 10.0).round() / 10.0;
     rounded.clamp(MIN_TARGET_MB, MAX_TARGET_MB)
-}
-
-fn gpu_pill_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    active: bool,
-    enabled: bool,
-    tooltip: &str,
-) -> bool {
-    let th = active_tokens(ui.ctx());
-    let desired = Vec2::new(90.0, 36.0);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(desired, sense);
-    let hovered = enabled && resp.hovered();
-
-    let fill = if hovered { th.elevated } else { th.bg };
-    let stroke = if hovered { th.border_strong } else { th.border };
-
-    let p = ui.painter();
-    p.rect(
-        rect,
-        Rounding::same(th.radius_control),
-        fill,
-        Stroke::new(1.0_f32, stroke),
-    );
-
-    let dot_col = if active { th.ok } else { th.muted };
-    p.circle_filled(Pos2::new(rect.left() + 16.0, rect.center().y), 3.0, dot_col);
-    p.text(
-        Pos2::new(rect.left() + 26.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::new(11.0, FontFamily::Monospace),
-        if active { th.text } else { th.muted },
-    );
-
-    let r = if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    };
-    r.on_hover_text(tooltip).clicked() && enabled
 }
 
 fn ghost_text_btn(

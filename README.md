@@ -12,8 +12,8 @@ Minimalist monochrome native Windows 11 video compressor in Rust — built for h
 ## Features
 
 - **Unified Target Size (`MB · H.264`)**:
-  - Single target size selector with direct numeric input, `−`/`+` steppers, mouse-wheel adjustment, and 1-click quick targets (`10 MB` Discord · `25 MB` Medium · `50 MB` Telegram · `100 MB` Large).
-  - Universal **H.264 (`yuv420p` + `+faststart`)** output guarantees inline playback in Discord, Telegram, browsers, and mobile apps, with automatic Target Size overshoot retry so clips strictly fit under the chosen limit.
+  - Minimal typographic Target Size card with live before/after savings summary, direct numeric MB input, and mouse-wheel adjustment (`Shift` for fine step).
+  - Universal **H.264 (`yuv420p` + `+faststart`)** output with automatic GPU acceleration (toggleable in Settings) and automatic Target Size overshoot retry so clips strictly fit under the chosen limit.
 - **Per-File Trim & Mute Before Encoding**:
   - **Inline Filmstrip Trimmer**: 6-frame keyframe filmstrip (~0.18s extraction on demand, 0% CPU idle), draggable dual range handles, mouse-wheel timecode inputs (`±1s` / `Shift ±0.1s` / `Ctrl ±5s`), optional instant **Stream Copy (`-c copy`)**, and exact `-ss` (before `-i`) + `-t` passed identically to both 2-pass steps.
   - **Per-File Mute (`-an`)**: Allocates 100% of the Target Size bitrate budget to video.
