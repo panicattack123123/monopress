@@ -1529,7 +1529,7 @@ dependencies = [
 [[package]]
 name = "mono-core"
 version = "0.3.0"
-source = "git+https://github.com/panicattack123123/mono-core.git#cf7773d30d4006eae06c65bfe5b5e3842605a8e1"
+source = "git+https://github.com/panicattack123123/mono-core.git?rev=d9e78dfc04f15234b1ecd815c0a3e7342f6dc133#d9e78dfc04f15234b1ecd815c0a3e7342f6dc133"
 dependencies = [
  "egui",
  "serde",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "monopress"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui",

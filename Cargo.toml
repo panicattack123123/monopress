@@ -1,12 +1,12 @@
 [package]
 name = "monopress"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2021"
 description = "Minimalist native Windows video compressor in the mono ecosystem"
 license = "MIT"
 
 [dependencies]
-mono-core = { git = "https://github.com/panicattack123123/mono-core.git" }
+mono-core = { git = "https://github.com/panicattack123123/mono-core.git", rev = "d9e78dfc04f15234b1ecd815c0a3e7342f6dc133" }
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.29"
 serde = { version = "1", features = ["derive"] }
