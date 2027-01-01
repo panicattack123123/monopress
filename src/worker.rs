@@ -1,6 +1,7 @@
 use eframe::egui;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -83,6 +84,12 @@ pub enum WorkerEvent {
         id: u64,
         output_path: PathBuf,
         out_size: u64,
+        log: String,
+    },
+    SizeLimitExceeded {
+        id: u64,
+        out_size: u64,
+        limit: u64,
         log: String,
     },
     Cancelled {
@@ -430,14 +437,33 @@ fn run_encode_job(
     ev_tx: &Sender<WorkerEvent>,
     ui: &UiNotifier,
 ) -> JobOutcome {
+    run_encode_job_with(ffmpeg, job, ctrl, ev_tx, ui, execute_plan_passes)
+}
+
+fn run_encode_job_with(
+    ffmpeg: &Path,
+    job: &EncodeJob,
+    ctrl: &WorkerControl,
+    ev_tx: &Sender<WorkerEvent>,
+    ui: &UiNotifier,
+    execute: impl Fn(&Path, u64, &EncodePlan, &WorkerControl, &Sender<WorkerEvent>, &UiNotifier, &mut String) -> Result<u64, JobOutcome>,
+) -> JobOutcome {
     ctrl.active_job_id.store(job.id, Ordering::SeqCst);
 
-    if let Some(parent) = job.plan.output_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
+    // FFmpeg must never write the intended destination directly. Even the
+    // first pass may fail while an older successful export is still there.
+    let mut staged = match stage_output(&job.plan) {
+        Ok(plan) => plan,
+        Err(e) => {
+            let _ = ev_tx.send(WorkerEvent::Error {
+                id: job.id, summary: format!("Cannot prepare temporary output: {}", e), log: String::new(),
+            });
+            ui.notify(true);
+            return JobOutcome::Error;
+        }
+    };
     if let Ok(mut g) = ctrl.active_output.lock() {
-        *g = Some(job.plan.output_path.clone());
+        *g = Some(staged.output_path.clone());
     }
 
     let _ = ev_tx.send(WorkerEvent::Started {
@@ -447,10 +473,10 @@ fn run_encode_job(
     ui.notify(false);
 
     let mut combined_log = String::new();
-    let mut out_size = match execute_plan_passes(
+    let mut out_size = match execute(
         ffmpeg,
         job.id,
-        &job.plan,
+        &staged,
         ctrl,
         ev_tx,
         ui,
@@ -492,10 +518,10 @@ fn run_encode_job(
                     &spec.encoders,
                     &spec.edits,
                     Some(retry_vbps),
-                    Some(job.plan.output_path.clone()),
+                    Some(staged.output_path.clone()),
                     &mut dummy_reserved,
                 );
-                match execute_plan_passes(
+                match execute(
                     ffmpeg,
                     job.id,
                     &retry_plan,
@@ -504,15 +530,47 @@ fn run_encode_job(
                     ui,
                     &mut combined_log,
                 ) {
-                    Ok(retry_sz) => out_size = retry_sz,
+                    Ok(retry_sz) => { out_size = retry_sz; staged = retry_plan; },
                     Err(outcome) => return outcome,
                 }
             }
         }
     }
 
-    if let Ok(mut g) = ctrl.active_output.lock() {
-        *g = None;
+    // Do not publish or auto-copy an oversized file as a successful job.
+    if let Err(limit) = validate_output_size(out_size, job.plan.target_bytes_limit) {
+        cleanup_after_cancel(&staged.output_path, None, ctrl);
+        combined_log.push_str(&format!("\nTarget size not reached: {} bytes, limit {} bytes.", out_size, limit));
+        let _ = ev_tx.send(WorkerEvent::SizeLimitExceeded { id: job.id, out_size, limit, log: combined_log });
+        ui.notify(true);
+        return JobOutcome::Error;
+    }
+
+    // Serialize the publication with emergency cleanup, and test cancellation
+    // again at the commit boundary (after the encoder has exited).
+    let publish = {
+        let mut active = ctrl.active_output.lock().unwrap_or_else(|e| e.into_inner());
+        let cancelled_batch = ctrl.cancel_batch.load(Ordering::SeqCst);
+        let cancelled_item = ctrl.cancel_item_id.load(Ordering::SeqCst) == job.id;
+        let result = if cancelled_batch || cancelled_item {
+            Err((cancelled_batch, None))
+        } else {
+            publish_staged(&staged.output_path, &job.plan.output_path, job.plan.overwrite_existing)
+                .map_err(|e| (false, Some(format!("Cannot publish output: {}", e))))
+        };
+        *active = None;
+        result
+    };
+    if let Err((batch, error)) = publish {
+        remove_file_with_retry(&staged.output_path);
+        if let Some(summary) = error {
+            let _ = ev_tx.send(WorkerEvent::Error { id: job.id, summary, log: combined_log });
+            ui.notify(true);
+            return JobOutcome::Error;
+        }
+        let _ = ev_tx.send(WorkerEvent::Cancelled { id: job.id, batch });
+        ui.notify(true);
+        return if batch { JobOutcome::CancelledBatch } else { JobOutcome::CancelledItem };
     }
     let _ = ev_tx.send(WorkerEvent::Done {
         id: job.id,
@@ -522,6 +580,59 @@ fn run_encode_job(
     });
     ui.notify(true);
     JobOutcome::Done
+}
+
+
+fn stage_output(plan: &EncodePlan) -> std::io::Result<EncodePlan> {
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let dir = plan.output_path.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    for _ in 0..100 {
+        let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".monopress-{}-{}.tmp.mp4", std::process::id(), nonce));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => {
+                let mut staged = plan.clone();
+                staged.output_path = path.clone();
+                let Some(arg) = staged.final_args.last_mut() else {
+                    remove_file_with_retry(&path);
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing final output argument"));
+                };
+                *arg = path.to_string_lossy().into_owned();
+                return Ok(staged);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not reserve a temporary output"))
+}
+
+fn validate_output_size(size: u64, limit: Option<u64>) -> Result<(), u64> {
+    if let Some(limit) = limit.filter(|limit| size > *limit) {
+        return Err(limit);
+    }
+    Ok(())
+}
+
+fn publish_staged(from: &Path, to: &Path, overwrite: bool) -> std::io::Result<()> {
+    // Same-directory rename: fully written video is published atomically.
+    // The std Windows rename replaces existing files, even when overwrite is off.
+    if overwrite {
+        return std::fs::rename(from, to);
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 fn remove_file_with_retry(path: &Path) {
@@ -849,6 +960,112 @@ fn truncate_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn review_plan(path: PathBuf, overwrite_existing: bool) -> EncodePlan {
+        EncodePlan {
+            final_args: vec![path.to_string_lossy().into_owned()],
+            output_path: path,
+            overwrite_existing,
+            effective_duration_sec: 1.0,
+            target_bytes_limit: Some(10),
+            planned_video_bps: Some(100_000),
+            is_two_pass: true,
+            pass1_args: Some(vec![]),
+            pass_log_prefix: None,
+        }
+    }
+
+    #[test]
+    fn failed_first_pass_keeps_previous_export() {
+        let dir = std::env::temp_dir().join(format!("monopress_previous_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("old.mp4");
+        std::fs::write(&out, b"old export").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let job = EncodeJob { id: 987, plan: review_plan(out.clone(), true), retry_spec: None };
+        let ui = UiNotifier { ctx: egui::Context::default(), visible: Arc::new(AtomicBool::new(true)), hwnd: 0 };
+        let result = run_encode_job(&dir.join("nonexistent-encoder.exe"), &job, &WorkerControl::new(), &tx, &ui);
+        assert!(matches!(result, JobOutcome::Error));
+        assert!(rx.try_iter().any(|e| matches!(e, WorkerEvent::Error { .. })));
+        assert_eq!(std::fs::read(&out).unwrap(), b"old export");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_file(out).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+
+    #[test]
+    fn oversized_job_does_not_report_done_or_replace_previous_export() {
+        let dir = std::env::temp_dir().join(format!("monopress_overshoot_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("old.mp4");
+        std::fs::write(&out, b"old export").unwrap();
+        let job = EncodeJob { id: 988, plan: review_plan(out.clone(), true), retry_spec: None };
+        let (tx, rx) = mpsc::channel();
+        let ui = UiNotifier { ctx: egui::Context::default(), visible: Arc::new(AtomicBool::new(true)), hwnd: 0 };
+        let result = run_encode_job_with(
+            Path::new("unused"), &job, &WorkerControl::new(), &tx, &ui,
+            |_, _, plan, _, _, _, _| {
+                assert_ne!(plan.output_path, out);
+                std::fs::write(&plan.output_path, [0u8; 20]).unwrap();
+                Ok(20)
+            },
+        );
+        assert!(matches!(result, JobOutcome::Error));
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(e, WorkerEvent::SizeLimitExceeded { out_size: 20, limit: 10, .. })));
+        assert!(!events.iter().any(|e| matches!(e, WorkerEvent::Done { .. })));
+        assert_eq!(std::fs::read(&out).unwrap(), b"old export");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_file(out).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+
+    #[test]
+    fn cancellation_before_publication_preserves_previous_export() {
+        let dir = std::env::temp_dir().join(format!("monopress_cancel_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("old.mp4");
+        std::fs::write(&out, b"old export").unwrap();
+        let job = EncodeJob { id: 989, plan: review_plan(out.clone(), true), retry_spec: None };
+        let (tx, rx) = mpsc::channel();
+        let ui = UiNotifier { ctx: egui::Context::default(), visible: Arc::new(AtomicBool::new(true)), hwnd: 0 };
+        let result = run_encode_job_with(
+            Path::new("unused"), &job, &WorkerControl::new(), &tx, &ui,
+            |_, _, plan, ctrl, _, _, _| {
+                std::fs::write(&plan.output_path, b"new").unwrap();
+                ctrl.cancel_batch.store(true, Ordering::SeqCst);
+                Ok(3)
+            },
+        );
+        assert!(matches!(result, JobOutcome::CancelledBatch));
+        assert!(rx.try_iter().any(|e| matches!(e, WorkerEvent::Cancelled { batch: true, .. })));
+        assert_eq!(std::fs::read(&out).unwrap(), b"old export");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_file(out).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn staged_publication_checks_size_and_no_overwrite() {
+        let dir = std::env::temp_dir().join(format!("monopress_publish_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("video.mp4");
+        std::fs::write(&dest, b"old").unwrap();
+        let staged = stage_output(&review_plan(dest.clone(), false)).unwrap();
+        std::fs::write(&staged.output_path, b"new").unwrap();
+        assert!(validate_output_size(20, Some(10)).is_err());
+        assert!(validate_output_size(10, Some(10)).is_ok());
+        assert!(validate_output_size(99, None).is_ok());
+        assert!(publish_staged(&staged.output_path, &dest, false).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        publish_staged(&staged.output_path, &dest, true).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        std::fs::remove_file(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
 
     #[test]
     fn parses_progress_values() {

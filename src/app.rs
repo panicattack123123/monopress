@@ -768,6 +768,17 @@ impl MonopressApp {
                     }
                     self.dispatch_next_job();
                 }
+                WorkerEvent::SizeLimitExceeded { id, out_size, limit, log } => {
+                    self.batch_failed += 1;
+                    if let Some(item) = self.queue.iter_mut().find(|i| i.id == id) {
+                        let summary = format!("{}: {} / {} B", lang.pick("Лимит не достигнут", "Target size not reached"), out_size, limit);
+                        item.status = ItemStatus::Error { summary };
+                        item.log = Some(log);
+                        item.output_path = None;
+                    }
+                    self.show_toast(lang.pick("Лимит не достигнут: увеличь размер или уменьши разрешение/длительность", "Target size not reached: increase limit or reduce resolution/duration"));
+                    self.dispatch_next_job();
+                }
                 WorkerEvent::Cancelled { id, batch } => {
                     if let Some(item) = self.queue.iter_mut().find(|i| i.id == id) {
                         item.status = ItemStatus::Cancelled;

@@ -311,6 +311,7 @@ pub fn estimate_encode(
 #[derive(Debug, Clone)]
 pub struct EncodePlan {
     pub output_path: PathBuf,
+    pub overwrite_existing: bool,
     pub effective_duration_sec: f64,
     pub target_bytes_limit: Option<u64>,
     pub planned_video_bps: Option<u64>,
@@ -427,6 +428,7 @@ pub fn build_encode_plan(
 
         return EncodePlan {
             output_path,
+            overwrite_existing: cfg.overwrite_existing,
             effective_duration_sec: eff_dur,
             target_bytes_limit: None,
             planned_video_bps: None,
@@ -633,6 +635,7 @@ pub fn build_encode_plan(
 
     EncodePlan {
         output_path,
+        overwrite_existing: cfg.overwrite_existing,
         effective_duration_sec: eff_dur,
         target_bytes_limit,
         planned_video_bps: effective_vbps,
