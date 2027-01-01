@@ -122,12 +122,22 @@ impl QueueItem {
     }
 }
 
+
+fn canonical_queue_key(path: &std::path::Path) -> String {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_lowercase()
+}
+fn next_batch_index(queue: &[QueueItem], approved: &HashSet<u64>) -> Option<usize> {
+    queue.iter().position(|item| approved.contains(&item.id) && item.media.is_some() && matches!(item.status, ItemStatus::Queued))
+}
+
 enum InstanceSignal {
     WakeAndDrainIpc,
 }
 
 pub struct MonopressApp {
     config: AppConfig,
+    gallery_test: bool,
+    gallery_test_snapshot: String,
     target_mb_text: String,
     tools: ToolPaths,
     encoders: AvailableEncoders,
@@ -139,6 +149,7 @@ pub struct MonopressApp {
     batch_completed: usize,
     batch_failed: usize,
     batch_reserved_outputs: HashSet<String>,
+    batch_item_ids: HashSet<u64>,
 
     show_settings: bool,
     autostart_cached: bool,
@@ -180,6 +191,7 @@ impl MonopressApp {
         instance_guard: SingleInstanceGuard,
         initial_paths: Vec<PathBuf>,
         start_minimized: bool,
+        gallery_test: bool,
     ) -> Self {
         let theme = ThemeSync::load_and_apply(&cc.egui_ctx);
 
@@ -208,14 +220,14 @@ impl MonopressApp {
             custom_ffmpeg_dir: config.custom_ffmpeg_dir.clone(),
         });
 
-        let initial_hide_tray = should_hide_child_tray();
+        let initial_hide_tray = gallery_test || should_hide_child_tray();
         let tray = if initial_hide_tray {
             None
         } else {
             AppTray::new(cc.egui_ctx.clone(), visible_flag.clone(), hwnd, config.lang).ok()
         };
         let tray_sync_dirty = Arc::new(AtomicBool::new(false));
-        let _tray_sync_watcher = mono_core::win::ChildTraySyncWatcher::spawn(initial_hide_tray, {
+        let _tray_sync_watcher = if gallery_test { None } else { mono_core::win::ChildTraySyncWatcher::spawn(initial_hide_tray, {
             let dirty = tray_sync_dirty.clone();
             let ctx_t = cc.egui_ctx.clone();
             move |_hide| {
@@ -223,9 +235,9 @@ impl MonopressApp {
                 wake_hidden_hwnd(hwnd);
                 ctx_t.request_repaint();
             }
-        });
+        }) };
 
-        let updater = {
+        let updater = if gallery_test { UpdaterHandle::disabled(GITHUB_REPO, env!("CARGO_PKG_VERSION")) } else {
             let en = check_updates_flag.clone();
             let stop = stop_flag.clone();
             let vis = visible_flag.clone();
@@ -264,11 +276,11 @@ impl MonopressApp {
         }
 
         let target_mb_text = format_mb_input(config.target_mb);
-        let autostart_cached = is_autostart_enabled();
-        let context_menu_cached = is_context_menu_enabled();
+        let autostart_cached = !gallery_test && is_autostart_enabled();
+        let context_menu_cached = !gallery_test && is_context_menu_enabled();
 
         let shutdown_requested = Arc::new(AtomicBool::new(false));
-        let _shutdown_listener = mono_core::win::GracefulShutdownListener::spawn({
+        let _shutdown_listener = if gallery_test { None } else { mono_core::win::GracefulShutdownListener::spawn({
             let flag = shutdown_requested.clone();
             let ctx_s = cc.egui_ctx.clone();
             move || {
@@ -276,10 +288,12 @@ impl MonopressApp {
                 wake_hidden_hwnd(hwnd);
                 ctx_s.request_repaint();
             }
-        });
+        }) };
 
         let mut app = Self {
             config,
+            gallery_test,
+            gallery_test_snapshot: String::new(),
             target_mb_text,
             tools: ToolPaths::default(),
             encoders: AvailableEncoders::default(),
@@ -290,6 +304,7 @@ impl MonopressApp {
             batch_completed: 0,
             batch_failed: 0,
             batch_reserved_outputs: HashSet::new(),
+            batch_item_ids: HashSet::new(),
             show_settings: false,
             autostart_cached,
             context_menu_cached,
@@ -344,17 +359,43 @@ impl MonopressApp {
         self.config.save();
     }
 
+    fn write_fixture_snapshot(&mut self) {
+        if !self.gallery_test { return; }
+        let Some(root) = crate::win::gallery_test_root() else { return; };
+        let entries: Vec<_> = self.queue.iter().map(|item| serde_json::json!({
+            "path": item.input_path.to_string_lossy(),
+            "status": format!("{:?}", item.status),
+            "duration": item.media.as_ref().map(|m| m.duration_sec)
+        })).collect();
+        let data = serde_json::json!({
+            "pid": std::process::id(), "batch_active": self.batch_active, "queue": entries
+        }).to_string();
+        if self.gallery_test_snapshot != data {
+            if mono_core::win::atomic_write(&root.join("queue-test.json"), data.as_bytes()).is_ok() {
+                self.gallery_test_snapshot = data;
+            }
+        }
+    }
+
     fn enqueue_paths(&mut self, raw_paths: &[PathBuf]) -> usize {
+        let safe_paths;
+        let raw_paths = if let Some(root) = crate::win::gallery_test_root() {
+            let clips = root.join("clips").canonicalize().unwrap_or_else(|_| root.join("clips"));
+            safe_paths = raw_paths.iter().filter_map(|p| p.canonicalize().ok())
+                .filter(|p| p.is_file() && p.starts_with(&clips)).collect::<Vec<_>>();
+            &safe_paths
+        } else { raw_paths };
         let files = collect_video_files(raw_paths);
         let mut existing: HashSet<String> = self
             .queue
             .iter()
-            .map(|item| item.input_path.to_string_lossy().to_ascii_lowercase())
+            .map(|item| canonical_queue_key(&item.input_path))
             .collect();
 
         let mut added = 0usize;
         for path in files {
-            let key = path.to_string_lossy().to_ascii_lowercase();
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            let key = canonical_queue_key(&path);
             if !existing.insert(key) {
                 continue;
             }
@@ -401,12 +442,14 @@ impl MonopressApp {
             return;
         }
 
+        self.batch_item_ids.clear();
         let mut any_ready = false;
         for item in &mut self.queue {
             if item.is_ready_to_compress() {
                 item.status = ItemStatus::Queued;
                 item.log = None;
                 item.show_log = false;
+                self.batch_item_ids.insert(item.id);
                 any_ready = true;
             }
         }
@@ -430,10 +473,7 @@ impl MonopressApp {
             return;
         };
 
-        let next_idx = self
-            .queue
-            .iter()
-            .position(|item| item.media.is_some() && matches!(item.status, ItemStatus::Queued));
+        let next_idx = next_batch_index(&self.queue, &self.batch_item_ids);
 
         let Some(idx) = next_idx else {
             self.finish_batch(false);
@@ -441,6 +481,7 @@ impl MonopressApp {
         };
 
         let item = &mut self.queue[idx];
+        self.batch_item_ids.remove(&item.id);
         let media = item.media.clone().unwrap();
         let plan = build_encode_plan(
             item.id,
@@ -483,6 +524,7 @@ impl MonopressApp {
 
     fn finish_batch(&mut self, cancelled: bool) {
         self.batch_active = false;
+        self.batch_item_ids.clear();
         self.batch_reserved_outputs.clear();
         let lang = self.config.lang;
         if let Some(ref tray) = self.tray {
@@ -631,7 +673,7 @@ impl MonopressApp {
 
         // Sync tray visibility with monohub mutex immediately on watcher signal or periodically
         let tray_dirty = self.tray_sync_dirty.swap(false, Ordering::AcqRel);
-        if tray_dirty || self.last_tray_check.elapsed() >= Duration::from_secs(3) {
+        if !self.gallery_test && (tray_dirty || self.last_tray_check.elapsed() >= Duration::from_secs(3)) {
             self.last_tray_check = Instant::now();
             if should_hide_child_tray() {
                 self.tray = None;
@@ -1166,8 +1208,8 @@ impl MonopressApp {
             );
             ui.add_space(4.0);
 
-            // System integrations
-            ui.horizontal_wrapped(|ui| {
+            // System integrations are intentionally unavailable in fixture mode.
+            ui.add_enabled_ui(!self.gallery_test, |ui| { ui.horizontal_wrapped(|ui| {
                 let mut ctx_menu = self.context_menu_cached;
                 if ui
                     .checkbox(
@@ -1207,7 +1249,7 @@ impl MonopressApp {
                         Err(e) => self.show_toast(e),
                     }
                 }
-            });
+            }); });
 
             // Footer row: Lang, FFmpeg folder, Updater
             ui.horizontal(|ui| {
@@ -1245,7 +1287,7 @@ impl MonopressApp {
                 } else {
                     lang.pick("Обновления", "Check update")
                 };
-                if pill_button(ui, upd_lbl) {
+                if !self.gallery_test && pill_button(ui, upd_lbl) {
                     self.manual_update_state = 1;
                     self.updater.check_now();
                 }
@@ -2135,6 +2177,7 @@ impl eframe::App for MonopressApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
+        self.write_fixture_snapshot();
         if self.shutdown_requested.swap(false, Ordering::SeqCst) {
             self.quit_app(ctx);
             return;
@@ -3183,6 +3226,25 @@ fn truncate_middle(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_ipc_items_wait_for_a_new_explicit_batch() {
+        let item = |id| QueueItem {
+            id, input_path: PathBuf::from(format!("clip-{id}.mp4")), display_name: String::new(),
+            file_size: 1, media: Some(MediaInfo::default()), status: ItemStatus::Queued,
+            output_path: None, log: None, show_log: false, edits: ItemEdits::default(),
+            trim_expanded: false, trim_start_text: String::new(), trim_end_text: String::new(),
+            filmstrip_requested: false, filmstrip_tex: None,
+        };
+        let queue = vec![item(1), item(2)];
+        let mut approved = HashSet::from([1]);
+        assert_eq!(next_batch_index(&queue, &approved), Some(0));
+        approved.remove(&1);
+        assert_eq!(next_batch_index(&queue, &approved), None);
+        approved.insert(2);
+        assert_eq!(next_batch_index(&queue, &approved), Some(1));
+    }
+
 
     #[test]
     fn step_target_mb_follows_clean_grid_and_clamps() {

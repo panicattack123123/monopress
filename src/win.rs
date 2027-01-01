@@ -41,11 +41,29 @@ const AUTOSTART_VAL: &str = "Monopress";
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "flv"];
 
+static GALLERY_TEST_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn init_gallery_test(root: PathBuf) {
+    let _ = GALLERY_TEST_ROOT.set(root);
+}
+pub fn gallery_test_root() -> Option<&'static Path> {
+    GALLERY_TEST_ROOT.get().map(PathBuf::as_path)
+}
 pub struct SingleInstanceGuard(mono_core::win::SingleInstanceGuard);
 
 impl SingleInstanceGuard {
     pub fn acquire() -> Option<Self> {
-        mono_core::win::SingleInstanceGuard::acquire(MUTEX_NAME, SHOW_EVENT_NAME).map(Self)
+        if let Some(root) = gallery_test_root() {
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            root.hash(&mut hash);
+            let id = hash.finish();
+            let mutex = format!("{}-gallery-{:016x}", MUTEX_NAME, id);
+            let event = format!("{}-gallery-{:016x}", SHOW_EVENT_NAME, id);
+            mono_core::win::SingleInstanceGuard::acquire(&mutex, &event).map(Self)
+        } else {
+            mono_core::win::SingleInstanceGuard::acquire(MUTEX_NAME, SHOW_EVENT_NAME).map(Self)
+        }
     }
 
     pub fn wait_show_until_stopped(&self) -> bool {
@@ -69,64 +87,99 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
 // Single-instance IPC inbox (%TEMP%\monopress_ipc)
 // ---------------------------------------------------------------------------
 
+const MAX_IPC_BYTES: u64 = 256 * 1024;
+const MAX_IPC_PATHS: usize = 512;
+
 fn ipc_dir() -> PathBuf {
-    std::env::temp_dir().join("monopress_ipc")
+    // Preserve the established per-user TEMP inbox for installed versions.
+    gallery_test_root().map(|root| root.join("ipc")).unwrap_or_else(|| std::env::temp_dir().join("monopress_ipc"))
 }
 
-/// Writes CLI file paths into a unique drop file before `SingleInstanceGuard::acquire`
-/// so a second instance's paths are already on disk when the primary wakes up.
-/// Returns the created drop file path so the primary instance can remove its own file.
-pub fn stage_ipc_paths(paths: &[PathBuf]) -> Option<PathBuf> {
-    if paths.is_empty() {
-        return None;
-    }
-    let dir = ipc_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let pid = std::process::id();
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!("drop_{}_{}.tmp", pid, ts));
-    let final_path = dir.join(format!("drop_{}_{}.txt", pid, ts));
-
+pub fn stage_ipc_paths(paths: &[PathBuf]) -> std::io::Result<Option<PathBuf>> {
+    stage_ipc_paths_in(&ipc_dir(), paths)
+}
+fn stage_ipc_paths_in(dir: &Path, paths: &[PathBuf]) -> std::io::Result<Option<PathBuf>> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if paths.is_empty() { return Ok(None); }
+    std::fs::create_dir_all(dir)?;
     let mut content = String::new();
-    for p in paths {
-        if let Some(s) = p.to_str() {
-            content.push_str(s);
-            content.push('\n');
-        }
+    for p in paths.iter().take(MAX_IPC_PATHS) {
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        let Some(s) = abs.to_str() else { continue; };
+        if !abs.is_absolute() || s.contains(['\r', '\n']) { continue; }
+        if content.len() + s.len() + 1 > MAX_IPC_BYTES as usize { break; }
+        content.push_str(s); content.push('\n');
     }
-    if std::fs::write(&tmp, content).is_ok() && std::fs::rename(&tmp, &final_path).is_ok() {
-        Some(final_path)
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-        None
+    if content.is_empty() { return Ok(None); }
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("drop_{}_{}_{}.tmp", pid, ts, seq));
+    let final_path = dir.join(format!("drop_{}_{}_{}.txt", pid, ts, seq));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = file.write_all(content.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    match result.and_then(|_| std::fs::rename(&tmp, &final_path)) {
+        Ok(()) => Ok(Some(final_path)),
+        Err(e) => { let _ = std::fs::remove_file(&tmp); Err(e) }
     }
 }
 
-pub fn drain_ipc_paths() -> Vec<PathBuf> {
-    let dir = ipc_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
+pub fn drain_ipc_paths() -> Vec<PathBuf> { drain_ipc_paths_in(&ipc_dir()) }
+
+fn drain_ipc_paths_in(dir: &Path) -> Vec<PathBuf> {
+    use std::io::Read;
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new(); };
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("txt") {
-            continue;
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        if !name.starts_with("drop_") || !name.ends_with(".txt") { continue; }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue; };
+        if !meta.file_type().is_file() { continue; }
+        // Old drops from a crashed sender should never queue indefinitely.
+        if meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 900) {
+            let _ = std::fs::remove_file(&p); continue;
         }
-        if let Ok(text) = std::fs::read_to_string(&p) {
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    out.push(PathBuf::from(trimmed));
+        if meta.len() <= MAX_IPC_BYTES {
+            let mut text = String::new();
+            if std::fs::File::open(&p).and_then(|f| f.take(MAX_IPC_BYTES + 1).read_to_string(&mut text)).is_ok()
+                && text.len() <= MAX_IPC_BYTES as usize {
+                for line in text.lines().take(MAX_IPC_PATHS) {
+                    // Do not trim paths: spaces and Unicode are meaningful.
+                    let path = PathBuf::from(line);
+                    if path.is_absolute() && path.exists() {
+                        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+                        if seen.insert(canonical.to_string_lossy().to_lowercase()) { out.push(canonical); }
+                    }
                 }
             }
         }
         let _ = std::fs::remove_file(&p);
     }
     out
+}
+
+#[cfg(test)]
+mod gallery_ipc_tests {
+    use super::*;
+    #[test]
+    fn exact_unicode_path_and_repeated_ipc_requests() {
+        let root = std::env::temp_dir().join(format!("mono_press_ipc_test_{}", std::process::id()));
+        let inbox = root.join("inbox"); std::fs::create_dir_all(&root).unwrap();
+        let p = root.join("Replay тест с пробелами.mp4"); std::fs::write(&p, b"fixture").unwrap();
+        let canonical = std::fs::canonicalize(&p).unwrap();
+        let first = stage_ipc_paths_in(&inbox, &[p.clone()]).unwrap().unwrap();
+        let second = stage_ipc_paths_in(&inbox, &[p.clone()]).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(drain_ipc_paths_in(&inbox), vec![canonical]);
+        assert!(drain_ipc_paths_in(&inbox).is_empty());
+        assert_eq!(std::fs::read(&p).unwrap(), b"fixture");
+        assert!(!first.exists() && !second.exists());
+        std::fs::remove_file(p).unwrap(); std::fs::remove_dir(inbox).unwrap(); std::fs::remove_dir(root).unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------

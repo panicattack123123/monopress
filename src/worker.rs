@@ -961,6 +961,40 @@ fn truncate_chars(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    // Explicitly supplied synthetic replay; CPU only and no real capture.
+    #[test]
+    #[ignore]
+    fn gallery_fixture_cpu_encode_preserves_source() {
+        let ffmpeg = PathBuf::from(std::env::var_os("MONO_GALLERY_FFMPEG").unwrap());
+        let src = PathBuf::from(std::env::var_os("MONO_GALLERY_FIXTURE").unwrap());
+        let original = std::fs::read(&src).unwrap();
+        let tools = ToolPaths { ffmpeg: Some(ffmpeg.clone()), ffprobe: None };
+        let media = probe_media(&tools, &src).unwrap();
+        let dir = std::env::temp_dir().join(format!("monopress_gallery_output_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.use_gpu = false; cfg.two_pass = true; cfg.target_mb = 1.0;
+        cfg.audio = crate::config::AudioOption::Mute;
+        cfg.custom_output_dir = Some(dir.to_string_lossy().into_owned());
+        let enc = AvailableEncoders { h264_cpu: true, ..Default::default() };
+        let edits = ItemEdits::default();
+        let plan = build_encode_plan(990, &src, &media, &cfg, &enc, &edits, None, None, &mut HashSet::new());
+        let dest = plan.output_path.clone();
+        let retry = OvershootRetrySpec { input_path: src.clone(), media, cfg, encoders: enc, edits };
+        let job = EncodeJob { id: 990, plan, retry_spec: Some(retry) };
+        let (tx, rx) = mpsc::channel();
+        let ui = UiNotifier { ctx: egui::Context::default(), visible: Arc::new(AtomicBool::new(true)), hwnd: 0 };
+        let result = run_encode_job(&ffmpeg, &job, &WorkerControl::new(), &tx, &ui);
+        assert!(matches!(result, JobOutcome::Done));
+        assert!(rx.try_iter().any(|e| matches!(e, WorkerEvent::Done { .. })));
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+        let size = std::fs::metadata(&dest).unwrap().len();
+        assert!(size > 0 && size <= 1024 * 1024);
+        std::fs::remove_file(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+
     fn review_plan(path: PathBuf, overwrite_existing: bool) -> EncodePlan {
         EncodePlan {
             final_args: vec![path.to_string_lossy().into_owned()],
